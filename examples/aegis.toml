@@ -1,0 +1,98 @@
+# Complete Aegis L7 Reverse Proxy & Traffic Manager configuration
+node_id = "edge-us-east-1"
+
+[listeners]
+http_addr = "127.0.0.1:8080"
+https_addr = "127.0.0.1:8443"
+http3_addr = "127.0.0.1:8443"
+admin_addr = "127.0.0.1:9090"
+drain_timeout_ms = 15000
+max_body_bytes = 10485760
+
+[tls]
+cert_path = "certs/server.pem"
+key_path = "certs/server.key"
+client_auth = "optional"
+client_ca_path = "certs/client-ca.pem"
+forward_client_cert_headers = true
+
+[rate_limit.backend]
+type = "peer_sync"
+peers = ["http://127.0.0.1:9091"]
+sync_interval_ms = 25
+window_ms = 1000
+auth_token = "replace-with-secret"
+
+[[clusters]]
+name = "api-primary"
+lb_policy = "peak_ewma"
+ewma_decay_ms = 10000
+connect_timeout_ms = 3000
+request_timeout_ms = 15000
+endpoints = [
+    { url = "http://127.0.0.1:3001", weight = 2 },
+    { url = "http://127.0.0.1:3002", weight = 1 },
+]
+
+[clusters.health_check]
+path = "/healthz"
+interval_ms = 5000
+timeout_ms = 2000
+healthy_threshold = 2
+unhealthy_threshold = 3
+
+[clusters.circuit_breaker]
+failure_rate_threshold = 0.5
+consecutive_failures = 5
+min_requests = 10
+window_secs = 30
+open_duration_ms = 10000
+half_open_max_probes = 3
+half_open_success_threshold = 2
+max_ejection_percent = 100
+
+[clusters.concurrency_limit]
+initial_limit = 32
+min_limit = 4
+max_limit = 512
+window_ms = 500
+min_rtt_reset_windows = 20
+smoothing = 0.35
+tolerance = 2.0
+backoff_ratio = 0.8
+
+[[clusters]]
+name = "api-shadow"
+lb_policy = "peak_ewma"
+endpoints = [
+    { url = "http://127.0.0.1:4001", weight = 1 },
+]
+
+[[routes]]
+name = "api-v1"
+hosts = ["api.example.com", "localhost"]
+path_match = { type = "prefix", value = "/api" }
+methods = ["GET", "POST", "PUT", "DELETE"]
+strip_prefix = "/api"
+rewrite_prefix = "/v1"
+backends = [{ cluster = "api-primary", weight = 100 }]
+
+[routes.retries]
+max_attempts = 2
+retry_on_statuses = [502, 503, 504]
+idempotent_only = true
+backoff_ms = 25
+
+[routes.rate_limit]
+requests_per_second = 100.0
+burst = 25
+key_by = { type = "header", value = "x-api-key" }
+
+[routes.shadow]
+cluster = "api-shadow"
+percentage = 10.0
+timeout_ms = 2000
+max_body_bytes = 1048576
+max_in_flight = 64
+sample_header = "x-request-id"
+headers_add = { "x-shadow-source" = "api-v1" }

@@ -1,0 +1,20 @@
+[package]
+name = "aegis-traffic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aegis-config.workspace = true
+async-trait.workspace = true
+dashmap.workspace = true
+fastrand.workspace = true
+parking_lot.workspace = true
+redis.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aegis-config",
+    "crates/aegis-traffic",
+    "crates/aegis-proxy",
+    "crates/aegis-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+aegis-config = { path = "crates/aegis-config" }
+aegis-traffic = { path = "crates/aegis-traffic" }
+aegis-proxy = { path = "crates/aegis-proxy" }
+
+anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+fastrand = "2"
+futures-util = "0.3"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["full"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "logging", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["full"] }
+notify = "8"
+parking_lot = "0.12"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "futures-io"] }
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+webpki-roots = "0.26"
+x509-parser = "0.18"
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
