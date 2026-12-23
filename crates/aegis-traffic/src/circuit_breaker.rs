@@ -1,6 +1,7 @@
+use crate::sync::Mutex;
 use aegis_config::CircuitBreakerConfig;
-use parking_lot::Mutex;
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -45,9 +46,46 @@ struct CircuitInner {
     times_opened: u64,
 }
 
+/// Limits how many breakers of one cluster may be open or half-open at the same time.
+pub struct EjectionBudget {
+    max: usize,
+    ejected: Mutex<usize>,
+}
+
+impl EjectionBudget {
+    pub fn new(max_ejection_percent: u8, endpoints: usize) -> Self {
+        Self {
+            max: endpoints * usize::from(max_ejection_percent) / 100,
+            ejected: Mutex::new(0),
+        }
+    }
+
+    /// Whether no endpoint can ever be ejected.
+    pub fn is_zero(&self) -> bool {
+        self.max == 0
+    }
+
+    fn try_take(&self) -> bool {
+        let mut ejected = self.ejected.lock();
+        let free = *ejected < self.max;
+        if free {
+            *ejected += 1;
+        }
+        free
+    }
+
+    fn give_back(&self) {
+        *self.ejected.lock() -= 1;
+    }
+}
+
 /// 3-state (Closed / Open / Half-Open) sliding-window circuit breaker.
+///
+/// With a budget, a breaker holds one slot from opening until it closes again, and
+/// stays closed while no slot is free.
 pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
+    budget: Option<Arc<EjectionBudget>>,
     open_duration: Duration,
     inner: Mutex<CircuitInner>,
 }
@@ -58,6 +96,7 @@ impl CircuitBreaker {
         let open_duration = Duration::from_millis(config.open_duration_ms);
         Self {
             config,
+            budget: None,
             open_duration,
             inner: Mutex::new(CircuitInner {
                 state: CircuitState::Closed,
@@ -67,6 +106,17 @@ impl CircuitBreaker {
                 times_opened: 0,
             }),
         }
+    }
+
+    pub fn with_budget(config: CircuitBreakerConfig, budget: Arc<EjectionBudget>) -> Self {
+        Self {
+            budget: Some(budget),
+            ..Self::new(config)
+        }
+    }
+
+    fn may_eject(&self) -> bool {
+        self.budget.as_ref().is_none_or(|b| b.try_take())
     }
 
     pub fn allow_request(&self) -> Option<CircuitPermitKind> {
@@ -114,6 +164,9 @@ impl CircuitBreaker {
             *consecutive_successes += 1;
             if *consecutive_successes >= self.config.half_open_success_threshold {
                 inner.state = CircuitState::Closed;
+                if let Some(budget) = &self.budget {
+                    budget.give_back();
+                }
                 inner.consecutive_failures = 0;
                 for b in &mut inner.buckets {
                     *b = Bucket::default();
@@ -129,20 +182,27 @@ impl CircuitBreaker {
         inner.consecutive_failures += 1;
 
         match (&inner.state, kind) {
-            (CircuitState::HalfOpen { .. }, _) | (_, CircuitPermitKind::Probe) => {
+            (
+                CircuitState::HalfOpen { .. } | CircuitState::Open { .. },
+                CircuitPermitKind::Probe,
+            )
+            | (CircuitState::HalfOpen { .. }, CircuitPermitKind::Normal) => {
                 inner.state = CircuitState::Open {
                     opened_at: Instant::now(),
                 };
                 inner.times_opened += 1;
             }
-            (CircuitState::Closed, CircuitPermitKind::Normal) => {
-                let (succ, fail) = sum_window(&inner.buckets, now_sec, self.config.window_secs.max(1));
+            (CircuitState::Closed, _) => {
+                let (succ, fail) =
+                    sum_window(&inner.buckets, now_sec, self.config.window_secs.max(1));
                 let total = succ + fail;
                 let consecutive_tripped = self.config.consecutive_failures > 0
                     && inner.consecutive_failures >= self.config.consecutive_failures;
                 let rate_tripped = total >= u64::from(self.config.min_requests)
                     && (fail as f64 / total as f64) >= self.config.failure_rate_threshold;
-                if consecutive_tripped || rate_tripped {
+                // A probe can still fail after others have closed the breaker.
+                let probe_failed = kind == CircuitPermitKind::Probe;
+                if (probe_failed || consecutive_tripped || rate_tripped) && self.may_eject() {
                     inner.state = CircuitState::Open {
                         opened_at: Instant::now(),
                     };
@@ -178,10 +238,23 @@ impl CircuitBreaker {
         self.inner.lock().times_opened
     }
 
+    /// Meant for a new, closed breaker.
     pub fn copy_state_from(&self, prev: &Self) {
         let src = prev.inner.lock();
         let mut dst = self.inner.lock();
-        dst.state = src.state.clone();
+        dst.state = match &src.state {
+            CircuitState::Closed => CircuitState::Closed,
+            _ if !self.may_eject() => CircuitState::Closed,
+            // Outstanding probes report to `prev`; counting them here would leak their slots.
+            CircuitState::HalfOpen {
+                consecutive_successes,
+                ..
+            } => CircuitState::HalfOpen {
+                in_flight_probes: 0,
+                consecutive_successes: *consecutive_successes,
+            },
+            other => other.clone(),
+        };
         dst.consecutive_failures = src.consecutive_failures;
         dst.times_opened = src.times_opened;
     }
@@ -211,7 +284,8 @@ fn sum_window(buckets: &[Bucket], now_sec: u64, window_secs: u64) -> (u64, u64) 
     let mut succ = 0u64;
     let mut fail = 0u64;
     for b in buckets {
-        if b.epoch_sec != 0 && now_sec.saturating_sub(b.epoch_sec) < window_secs {
+        // Unused buckets look like ones of second 0, but have no outcomes to add.
+        if now_sec.saturating_sub(b.epoch_sec) < window_secs {
             succ += b.successes;
             fail += b.failures;
         }

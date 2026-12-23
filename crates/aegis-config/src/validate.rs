@@ -1,9 +1,12 @@
+use crate::ip_range::IpRange;
+use crate::redact::REDACTED;
 use crate::schema::{
     AdaptiveConcurrencyConfig, CircuitBreakerConfig, ClientAuthMode, PathMatchConfig, ProxyConfig,
-    RateLimitBackendConfig,
+    RateLimitBackendConfig, WasmFilterConfig,
 };
 use regex::Regex;
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use thiserror::Error;
 use url::Url;
 
@@ -40,11 +43,37 @@ impl ProxyConfig {
             );
         }
 
+        let limits = &self.listeners.limits;
+        for (name, zero) in [
+            ("max_connections", limits.max_connections == 0),
+            ("header_read_timeout_ms", limits.header_read_timeout_ms == 0),
+            ("body_read_timeout_ms", limits.body_read_timeout_ms == 0),
+            (
+                "tls_handshake_timeout_ms",
+                limits.tls_handshake_timeout_ms == 0,
+            ),
+            ("stream_idle_timeout_ms", limits.stream_idle_timeout_ms == 0),
+        ] {
+            if zero {
+                errors.push(format!("listeners.limits.{name} must be > 0"));
+            }
+        }
+
+        for range in &self.listeners.trusted_proxies {
+            if let Err(err) = range.parse::<IpRange>() {
+                errors.push(format!("listeners.trusted_proxies: {err}"));
+            }
+        }
+
+        self.validate_admin_auth(&mut errors);
+
         let needs_tls = self.listeners.https_addr.is_some() || self.listeners.http3_addr.is_some();
         if needs_tls {
             match &self.tls {
                 None => {
-                    errors.push("tls section is required when https_addr or http3_addr is set".to_string());
+                    errors.push(
+                        "tls section is required when https_addr or http3_addr is set".to_string(),
+                    );
                 }
                 Some(tls) => {
                     if tls.client_auth != ClientAuthMode::Off && tls.client_ca_path.is_none() {
@@ -91,7 +120,8 @@ impl ProxyConfig {
                 if ep.weight == 0 {
                     errors.push(format!(
                         "cluster '{}' endpoint '{}' weight must be > 0",
-                        cluster.name, ep.url
+                        cluster.name,
+                        crate::redacted_url(&ep.url)
                     ));
                 }
                 match Url::parse(&ep.url) {
@@ -99,12 +129,13 @@ impl ProxyConfig {
                     Ok(u) => errors.push(format!(
                         "cluster '{}' endpoint '{}' has unsupported scheme '{}'",
                         cluster.name,
-                        ep.url,
+                        crate::redacted_url(&ep.url),
                         u.scheme()
                     )),
                     Err(e) => errors.push(format!(
                         "cluster '{}' endpoint '{}' is not a valid URL: {e}",
-                        cluster.name, ep.url
+                        cluster.name,
+                        crate::redacted_url(&ep.url)
                     )),
                 }
             }
@@ -127,6 +158,8 @@ impl ProxyConfig {
             }
         }
 
+        let wasm_names = validate_wasm_filters(&self.wasm_filters, &mut errors);
+
         let mut route_names = HashSet::new();
         for route in &self.routes {
             if route.name.trim().is_empty() {
@@ -142,6 +175,15 @@ impl ProxyConfig {
                     "route '{}' has invalid regex '{}': {e}",
                     route.name, pat
                 ));
+            }
+
+            for method in &route.methods {
+                if !is_http_token(method.trim()) {
+                    errors.push(format!(
+                        "route '{}' has invalid method '{method}'",
+                        route.name
+                    ));
+                }
             }
 
             if route.backends.is_empty() {
@@ -205,6 +247,15 @@ impl ProxyConfig {
                     ));
                 }
             }
+
+            for filter_name in &route.wasm_filters {
+                if !wasm_names.contains(filter_name.as_str()) {
+                    errors.push(format!(
+                        "route '{}' references unknown wasm filter '{}'",
+                        route.name, filter_name
+                    ));
+                }
+            }
         }
 
         if errors.is_empty() {
@@ -212,6 +263,143 @@ impl ProxyConfig {
         } else {
             Err(ConfigError::Validation(errors))
         }
+    }
+
+    /// Token of the peer-sync backend, if that backend is configured with one.
+    pub fn peer_sync_token(&self) -> Option<&str> {
+        match self.rate_limit.as_ref().map(|rl| &rl.backend) {
+            Some(RateLimitBackendConfig::PeerSync { auth_token, .. }) => auth_token.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Tokens an admin listener reachable from other machines cannot run without.
+    pub fn missing_admin_tokens(&self) -> Option<&'static str> {
+        if self.listeners.admin_token.is_none() {
+            return Some("listeners.admin_token is required when the admin API is not on loopback");
+        }
+        let peer_sync = matches!(
+            self.rate_limit.as_ref().map(|rl| &rl.backend),
+            Some(RateLimitBackendConfig::PeerSync { .. })
+        );
+        if peer_sync && self.peer_sync_token().is_none() {
+            return Some(
+                "rate_limit.backend.auth_token is required when the admin API is not on loopback",
+            );
+        }
+        None
+    }
+
+    fn validate_admin_auth(&self, errors: &mut Vec<String>) {
+        let admin_token = self.listeners.admin_token.as_deref();
+        let peer_token = self.peer_sync_token();
+        for (name, token) in [
+            ("listeners.admin_token", admin_token),
+            ("rate_limit.backend.auth_token", peer_token),
+        ] {
+            if token.is_some_and(|t| t.trim().is_empty()) {
+                errors.push(format!("{name} must not be empty"));
+            }
+            if token == Some(REDACTED) {
+                errors.push(format!("{name} is a redacted placeholder, not a token"));
+            }
+        }
+        if admin_token.is_some() && admin_token == peer_token {
+            errors.push(
+                "rate_limit.backend.auth_token must differ from listeners.admin_token".to_string(),
+            );
+        }
+        let redacted_url = match self.rate_limit.as_ref().map(|rl| &rl.backend) {
+            Some(RateLimitBackendConfig::Redis { url, .. }) => is_redacted_url(url),
+            Some(RateLimitBackendConfig::PeerSync { peers, .. }) => {
+                peers.iter().any(|p| is_redacted_url(p))
+            }
+            _ => false,
+        } || self
+            .clusters
+            .iter()
+            .flat_map(|c| &c.endpoints)
+            .any(|e| is_redacted_url(&e.url));
+        let redacted_header = self.routes.iter().any(|r| {
+            r.headers
+                .values()
+                .chain(r.request_headers_add.values())
+                .chain(r.response_headers_add.values())
+                .chain(r.shadow.iter().flat_map(|s| s.headers_add.values()))
+                .any(|v| v == REDACTED)
+        }) || self
+            .wasm_filters
+            .iter()
+            .flat_map(|f| f.config.values())
+            .any(|v| v == REDACTED);
+        if redacted_url || redacted_header {
+            errors
+                .push("config contains redacted placeholders in place of real values".to_string());
+        }
+
+        if let Some(addr) = &self.listeners.admin_addr
+            && !is_loopback_addr(addr)
+            && let Some(problem) = self.missing_admin_tokens()
+        {
+            errors.push(problem.to_string());
+        }
+    }
+}
+
+fn validate_wasm_filters<'a>(
+    filters: &'a [WasmFilterConfig],
+    errors: &mut Vec<String>,
+) -> HashSet<&'a str> {
+    const MIN_MEMORY_BYTES: usize = 65_536;
+    const MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+
+    let mut names = HashSet::new();
+    for filter in filters {
+        if filter.name.trim().is_empty() {
+            errors.push("wasm_filters name must not be empty".to_string());
+        } else if !names.insert(filter.name.as_str()) {
+            errors.push(format!("duplicate wasm filter name '{}'", filter.name));
+        }
+
+        if filter.path.as_os_str().is_empty() {
+            errors.push(format!(
+                "wasm filter '{}' path must not be empty",
+                filter.name
+            ));
+        }
+        if filter.max_fuel == 0 {
+            errors.push(format!(
+                "wasm filter '{}' max_fuel must be > 0",
+                filter.name
+            ));
+        }
+        if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&filter.max_memory_bytes) {
+            errors.push(format!(
+                "wasm filter '{}' max_memory_bytes must be within {MIN_MEMORY_BYTES}..={MAX_MEMORY_BYTES}",
+                filter.name
+            ));
+        }
+    }
+    names
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn is_redacted_url(raw: &str) -> bool {
+    raw == REDACTED || Url::parse(raw).is_ok_and(|u| u.password() == Some("%5Bredacted%5D"))
+}
+
+/// Host names other than `localhost` count as non-loopback because they can resolve anywhere.
+fn is_loopback_addr(addr: &str) -> bool {
+    match addr.parse::<SocketAddr>() {
+        Ok(a) => a.ip().is_loopback(),
+        Err(_) => addr
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost")),
     }
 }
 

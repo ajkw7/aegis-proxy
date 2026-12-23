@@ -7,13 +7,13 @@ license.workspace = true
 [dependencies]
 aegis-config.workspace = true
 aegis-traffic.workspace = true
+aegis-wasm.workspace = true
 arc-swap.workspace = true
 axum.workspace = true
 bytes.workspace = true
 fastrand.workspace = true
 futures-util.workspace = true
 h3.workspace = true
-h3-quinn.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -23,7 +23,6 @@ parking_lot.workspace = true
 quinn.workspace = true
 regex.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -37,7 +36,9 @@ webpki-roots.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
+h3-quinn.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true
 
 [lints]

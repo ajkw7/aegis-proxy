@@ -1,17 +1,27 @@
+use crate::body::{
+    Buffered, Exchange, ProxyBody, RequestBody, RequestBodyError, ResponseBody, ResponseBodyError,
+    UpstreamLease, full, peek,
+};
+use crate::connection::{ClientConnection, ServerContext};
 use crate::router::{CompiledRoute, Router};
 use crate::tls::ClientCertIdentity;
-use crate::upstream::ClusterRuntime;
-use aegis_config::{ProxyConfig, RateLimitKeyBy};
-use aegis_traffic::{MetricsRegistry, RateLimiter, SelectError};
+use crate::tunnel;
+use crate::upstream::{ClusterRuntime, FetchError, fetch, is_long_lived, send};
+use aegis_config::{IpRange, ProxyConfig, RateLimitKeyBy};
+use aegis_traffic::{ConcurrencyPermit, MetricsRegistry, RateLimiter, SelectError};
+use aegis_wasm::{FilterAction, FilterExecutionStats, WasmFilterRegistry};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{self, HOST, HeaderName, HeaderValue};
-use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
+use http::uri::Authority;
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
+use http_body_util::BodyExt;
+use hyper::body::Body;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -24,6 +34,13 @@ const HOP_BY_HOP_HEADERS: [&str; 7] = [
     "transfer-encoding",
     "upgrade",
 ];
+
+/// Responses that announce at most this length are held back until they are complete, so
+/// that a broken one can still be retried or answered with an error.
+const MAX_HELD_RESPONSE_BYTES: u64 = 64 * 1024;
+
+/// Headers that claim to know the client's address, dropped unless a trusted proxy sent them.
+const CLIENT_ADDRESS_HEADERS: [&str; 3] = ["x-forwarded-for", "forwarded", "x-real-ip"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpProtocol {
@@ -42,19 +59,58 @@ impl HttpProtocol {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RequestContext {
     pub protocol: HttpProtocol,
+    /// Whether the client connection is encrypted, which the HTTP version does not tell.
+    pub tls: bool,
     pub client_addr: SocketAddr,
     pub client_cert: Option<ClientCertIdentity>,
+    pub connection: ClientConnection,
 }
 
+/// A request body that has not been sent upstream yet.
+enum RequestSource {
+    /// Can be sent any number of times.
+    Held(Buffered),
+    /// Can be sent once.
+    Stream(ProxyBody),
+}
+
+impl RequestSource {
+    /// Reads and drops the body before an answer that does not depend on it. An HTTP/1
+    /// client that is still sending when its connection closes may never see the answer.
+    async fn discard(self, ctx: &RequestContext) -> Result<(), RequestBodyError> {
+        match self {
+            Self::Stream(body) if ctx.protocol == HttpProtocol::Http1 => {
+                limited(body, &Exchange::new(), &ctx.connection.server)
+                    .discard()
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn limited(body: ProxyBody, exchange: &Arc<Exchange>, server: &ServerContext) -> RequestBody {
+    RequestBody::new(
+        body,
+        Arc::clone(exchange),
+        server.max_body_bytes,
+        server.body_read_timeout,
+    )
+}
+
+#[derive(Clone)]
 pub struct RuntimeState {
     pub generation: u64,
     pub config: ProxyConfig,
     pub router: Router,
     pub clusters: HashMap<String, Arc<ClusterRuntime>>,
     pub rate_limiter: Arc<dyn RateLimiter>,
+    pub wasm_registry: Arc<WasmFilterRegistry>,
+    /// Peers whose forwarded client addresses are believed.
+    pub trusted_proxies: Vec<IpRange>,
     pub forward_client_cert_headers: bool,
     pub alt_svc_port: Option<u16>,
     pub health_cancel: CancellationToken,
@@ -70,7 +126,12 @@ impl ProxyEngine {
         Self { state, metrics }
     }
 
-    pub async fn handle_request(&self, req: Request<Bytes>, ctx: RequestContext) -> Response<Bytes> {
+    /// Returns as soon as the response can start; its body arrives as the upstream sends it.
+    pub async fn handle_request(
+        &self,
+        req: Request<ProxyBody>,
+        ctx: RequestContext,
+    ) -> Response<ProxyBody> {
         let start = Instant::now();
         let state = self.state.load_full();
         let resp = self.dispatch(&state, req, &ctx).await;
@@ -82,10 +143,26 @@ impl ProxyEngine {
     async fn dispatch(
         &self,
         state: &Arc<RuntimeState>,
-        req: Request<Bytes>,
+        mut req: Request<ProxyBody>,
         ctx: &RequestContext,
-    ) -> Response<Bytes> {
+    ) -> Response<ProxyBody> {
+        let server = &ctx.connection.server;
+        let mut client_upgrade =
+            is_websocket_request(&req, ctx.protocol).then(|| hyper::upgrade::on(&mut req));
         let (parts, body) = req.into_parts();
+        if body.size_hint().lower() > server.max_body_bytes as u64 {
+            return body_error(
+                RequestBodyError::TooLarge,
+                &[],
+                state.alt_svc_port,
+                ctx.protocol,
+            );
+        }
+        let mut source = if body.is_end_stream() || body.size_hint().exact() == Some(0) {
+            RequestSource::Held(Buffered::default())
+        } else {
+            RequestSource::Stream(body)
+        };
         let method = parts.method;
         let orig_uri = parts.uri;
         let mut headers = parts.headers;
@@ -98,58 +175,142 @@ impl ProxyEngine {
             .or_else(|| orig_uri.authority().map(|a| a.as_str().to_owned()))
             .unwrap_or_default();
 
-        let path = orig_uri.path();
-        let path_and_query = orig_uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/");
-
-        let Some(route) = state.router.match_request(&host, path, &method, &headers).cloned() else {
-            return plain_error(StatusCode::NOT_FOUND, "no matching route", &[], state.alt_svc_port, ctx.protocol);
-        };
-
-        // Always strip spoofable client cert headers before injecting verified ones.
-        headers.remove("x-client-cert-subject");
-        headers.remove("x-client-cert-cn");
-        headers.remove("x-client-cert-fingerprint");
-
-        if state.forward_client_cert_headers
-            && let Some(id) = &ctx.client_cert
-        {
-            if let Ok(v) = HeaderValue::from_str(&id.subject) {
-                headers.insert(HeaderName::from_static("x-client-cert-subject"), v);
-            }
-            if let Some(cn) = &id.common_name
-                && let Ok(v) = HeaderValue::from_str(cn)
-            {
-                headers.insert(HeaderName::from_static("x-client-cert-cn"), v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&id.sha256_fingerprint) {
-                headers.insert(HeaderName::from_static("x-client-cert-fingerprint"), v);
+        // Before routing, so that a made-up address cannot select a route either.
+        let peer_trusted = is_trusted(&state.trusted_proxies, ctx.client_addr.ip());
+        if !peer_trusted {
+            for name in CLIENT_ADDRESS_HEADERS {
+                headers.remove(name);
             }
         }
 
-        // Standard forwarding headers.
-        let client_ip = ctx.client_addr.ip().to_string();
-        let xff = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            Some(existing) => format!("{existing}, {client_ip}"),
-            None => client_ip.clone(),
+        // Likewise, and again below because `Connection` could name them.
+        let client_cert = ctx
+            .client_cert
+            .as_ref()
+            .filter(|_| state.forward_client_cert_headers);
+        set_client_cert_headers(&mut headers, client_cert);
+
+        let path = orig_uri.path();
+        let mut path_and_query = orig_uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/")
+            .to_string();
+
+        // The upstream may resolve them, and then serve a path that no route has allowed.
+        if has_dot_segment(path) {
+            return reject(
+                source,
+                StatusCode::BAD_REQUEST,
+                "path has dot segments",
+                &[],
+                state,
+                ctx,
+            )
+            .await;
+        }
+
+        let Some(route) = state
+            .router
+            .match_request(&host, path, &method, &headers)
+            .cloned()
+        else {
+            return reject(
+                source,
+                StatusCode::NOT_FOUND,
+                "no matching route",
+                &[],
+                state,
+                ctx,
+            )
+            .await;
         };
+
+        // The only thing `TE` can ask for end to end, and gRPC servers insist on it.
+        let accepts_trailers = headers.get_all(header::TE).iter().any(|v| {
+            v.to_str().is_ok_and(|v| {
+                v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("trailers"))
+            })
+        });
+        // Before the proxy adds its own headers, which `Connection` could name otherwise.
+        strip_hop_by_hop(&mut headers);
+        headers.remove(header::TE);
+        if accepts_trailers {
+            headers.insert(header::TE, HeaderValue::from_static("trailers"));
+        }
+
+        set_client_cert_headers(&mut headers, client_cert);
+
+        // Standard forwarding headers.
+        let (client_ip, xff) =
+            resolve_client(&state.trusted_proxies, ctx.client_addr.ip(), &headers);
+        let client_ip = client_ip.to_string();
         if let Ok(v) = HeaderValue::from_str(&xff) {
             headers.insert(HeaderName::from_static("x-forwarded-for"), v);
         }
-        let proto = if matches!(ctx.protocol, HttpProtocol::Http2 | HttpProtocol::Http3) {
-            "https"
-        } else {
-            "http"
-        };
-        headers.insert(
-            HeaderName::from_static("x-forwarded-proto"),
-            HeaderValue::from_static(proto),
-        );
+        if !(peer_trusted && has_valid_single(&headers, "x-forwarded-proto", is_http_scheme)) {
+            let proto = if ctx.tls { "https" } else { "http" };
+            headers.insert(
+                HeaderName::from_static("x-forwarded-proto"),
+                HeaderValue::from_static(proto),
+            );
+        }
+        if !(peer_trusted && has_valid_single(&headers, "x-forwarded-host", is_host_and_port)) {
+            headers.remove("x-forwarded-host");
+            if !host.is_empty()
+                && let Ok(v) = HeaderValue::from_str(&host)
+            {
+                headers.insert(HeaderName::from_static("x-forwarded-host"), v);
+            }
+        }
 
-        // 1. Distributed rate limiting.
+        // 1. WASM L7 request-header filters (run before rate limiting).
         let mut extra_resp_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+        if !route.config.wasm_filters.is_empty() {
+            match state
+                .wasm_registry
+                .run_request_headers(
+                    &route.config.wasm_filters,
+                    &method,
+                    &mut path_and_query,
+                    &mut headers,
+                )
+                .await
+            {
+                Ok(outcome) => {
+                    record_wasm_stats(&self.metrics, outcome.stats);
+                    if let FilterAction::ShortCircuit(local) = outcome.action {
+                        return reject_local(
+                            source,
+                            local.status,
+                            local.body,
+                            &local.headers,
+                            state,
+                            ctx,
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    self.metrics
+                        .wasm_filter_errors_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    warn!(route = %route.config.name, error = %err, "WASM request filter failed");
+                    return reject(
+                        source,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "wasm filter error",
+                        &extra_resp_headers,
+                        state,
+                        ctx,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        // 2. Distributed rate limiting.
         if let Some(rl_cfg) = &route.config.rate_limit {
             let key = build_rate_limit_key(
                 &route.config.name,
@@ -185,38 +346,89 @@ impl ProxyEngine {
                 if let Ok(v) = HeaderValue::from_str(&retry_secs.to_string()) {
                     extra_resp_headers.push((header::RETRY_AFTER, v));
                 }
-                return plain_error(
+                return reject(
+                    source,
                     StatusCode::TOO_MANY_REQUESTS,
                     "rate limit exceeded",
                     &extra_resp_headers,
-                    state.alt_svc_port,
-                    ctx.protocol,
-                );
+                    state,
+                    ctx,
+                )
+                .await;
             }
         }
 
         // 2. Select backend cluster.
         let Some(backend_sel) = route.pick_backend() else {
-            return plain_error(
+            return reject(
+                source,
                 StatusCode::BAD_GATEWAY,
                 "route has no backend cluster",
                 &extra_resp_headers,
-                state.alt_svc_port,
-                ctx.protocol,
-            );
+                state,
+                ctx,
+            )
+            .await;
         };
         let Some(cluster) = state.clusters.get(&backend_sel.cluster).cloned() else {
-            return plain_error(
+            return reject(
+                source,
                 StatusCode::BAD_GATEWAY,
                 "backend cluster unavailable",
                 &extra_resp_headers,
-                state.alt_svc_port,
-                ctx.protocol,
-            );
+                state,
+                ctx,
+            )
+            .await;
         };
 
+        let retry_cfg = route.config.retries.as_ref();
+        let max_attempts = match retry_cfg {
+            Some(rc) if !rc.idempotent_only || is_idempotent(&method) => rc.max_attempts.max(1),
+            _ => 1,
+        };
+        // Only the first read tells whether these requests have a body. It rarely does, and
+        // the upstream should not be told otherwise.
+        source = match source {
+            RequestSource::Stream(body)
+                if rarely_has_body(&method) && body.size_hint().exact().is_none() =>
+            {
+                let peeked = tokio::time::timeout(server.body_read_timeout, peek(body)).await;
+                let peeked = match peeked {
+                    Ok(Ok(Some(body))) => Ok(RequestSource::Stream(body)),
+                    Ok(Ok(None)) => Ok(RequestSource::Held(Buffered::default())),
+                    Ok(Err(_)) => Err(RequestBodyError::Read),
+                    Err(_) => Err(RequestBodyError::TimedOut),
+                };
+                match peeked {
+                    Ok(source) => source,
+                    Err(err) => {
+                        return body_error(
+                            err,
+                            &extra_resp_headers,
+                            state.alt_svc_port,
+                            ctx.protocol,
+                        );
+                    }
+                }
+            }
+            source => source,
+        };
+        // A body can only be sent again if it is kept. Read before a concurrency slot is
+        // taken, so that a slow client does not occupy one.
+        if max_attempts > 1
+            && let RequestSource::Stream(body) = source
+        {
+            match Buffered::read(limited(body, &Exchange::new(), server)).await {
+                Ok(held) => source = RequestSource::Held(held),
+                Err(err) => {
+                    return body_error(err, &extra_resp_headers, state.alt_svc_port, ctx.protocol);
+                }
+            }
+        }
+
         // 3. Adaptive concurrency limiting (Little's Law) — route and cluster levels.
-        let mut _route_permit = match &route.concurrency_limiter {
+        let route_permit = match &route.concurrency_limiter {
             Some(lim) => match lim.try_acquire() {
                 Some(p) => Some(p),
                 None => {
@@ -228,18 +440,20 @@ impl ProxyEngine {
                         HeaderValue::from_static("concurrency-limit"),
                     ));
                     extra_resp_headers.push((header::RETRY_AFTER, HeaderValue::from_static("1")));
-                    return plain_error(
+                    return reject(
+                        source,
                         StatusCode::SERVICE_UNAVAILABLE,
                         "route concurrency limit reached",
                         &extra_resp_headers,
-                        state.alt_svc_port,
-                        ctx.protocol,
-                    );
+                        state,
+                        ctx,
+                    )
+                    .await;
                 }
             },
             None => None,
         };
-        let mut _cluster_permit = match &cluster.concurrency_limiter {
+        let cluster_permit = match &cluster.concurrency_limiter {
             Some(lim) => match lim.try_acquire() {
                 Some(p) => Some(p),
                 None => {
@@ -251,20 +465,21 @@ impl ProxyEngine {
                         HeaderValue::from_static("concurrency-limit"),
                     ));
                     extra_resp_headers.push((header::RETRY_AFTER, HeaderValue::from_static("1")));
-                    return plain_error(
+                    return reject(
+                        source,
                         StatusCode::SERVICE_UNAVAILABLE,
                         "cluster concurrency limit reached",
                         &extra_resp_headers,
-                        state.alt_svc_port,
-                        ctx.protocol,
-                    );
+                        state,
+                        ctx,
+                    )
+                    .await;
                 }
             },
             None => None,
         };
 
-        // Apply route request header additions & strip hop-by-hop headers.
-        strip_hop_by_hop(&mut headers);
+        // Apply route request header additions.
         for (k, v) in &route.config.request_headers_add {
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(k.as_bytes()),
@@ -274,7 +489,7 @@ impl ProxyEngine {
             }
         }
 
-        let rewritten_pq = route.rewrite_path_and_query(path_and_query);
+        let rewritten_pq = route.rewrite_path_and_query(&path_and_query);
         let timeout = Duration::from_millis(
             route
                 .config
@@ -283,14 +498,13 @@ impl ProxyEngine {
                 .max(50),
         );
 
-        let retry_cfg = route.config.retries.as_ref();
-        let max_attempts = match retry_cfg {
-            Some(rc) if !rc.idempotent_only || is_idempotent(&method) => rc.max_attempts.max(1),
-            _ => 1,
-        };
+        // Decided up front, because the body has to be copied while it passes.
+        let mut shadow_copy = None;
+        let shadowed = client_upgrade.is_none() && wants_shadow(&route, &headers, &source);
 
+        let mut permits = [route_permit, cluster_permit];
         let mut last_exclude: Option<String> = None;
-        let mut final_resp: Option<(Response<Bytes>, String)> = None;
+        let mut final_resp: Option<Response<ProxyBody>> = None;
         let mut last_err_status = StatusCode::BAD_GATEWAY;
         let mut last_err_msg = "upstream request failed".to_string();
 
@@ -326,46 +540,87 @@ impl ProxyEngine {
             let target_str = format!("{}{}", ep_url.trim_end_matches('/'), rewritten_pq);
             let Ok(target_uri) = target_str.parse::<Uri>() else {
                 selected.record_outcome(false);
-                last_err_msg = format!("invalid upstream URI: {target_str}");
+                last_err_msg = "invalid upstream URI".to_string();
                 continue;
             };
 
             let mut out_headers = headers.clone();
             // Let hyper derive the Host header matching the upstream URI authority.
             out_headers.remove(HOST);
+            // Likewise the framing, which can differ from that of the incoming request.
+            out_headers.remove(header::CONTENT_LENGTH);
+            if client_upgrade.is_some() {
+                set_upgrade_headers(&mut out_headers);
+            }
+
+            let exchange = Exchange::new();
+            let taken = std::mem::replace(&mut source, RequestSource::Held(Buffered::default()));
+            let out_body = match taken {
+                RequestSource::Held(held) => {
+                    let body = held.to_body();
+                    source = RequestSource::Held(held);
+                    body
+                }
+                // Happens once at most: without retries there is a single attempt.
+                RequestSource::Stream(body) => {
+                    let mut body = limited(body, &exchange, server);
+                    if shadowed && let Some(dispatcher) = &route.shadow_dispatcher {
+                        let (tx, rx) = oneshot::channel();
+                        body.copy_to(dispatcher.config.max_body_bytes, tx);
+                        shadow_copy = Some(rx);
+                    }
+                    body.map_err(Into::into).boxed_unsync()
+                }
+            };
+
+            // HTTP/1 has no body without framing, and hyper does not expect one here.
+            // For HTTP/2, it removes the header.
+            if matches!(method, Method::GET | Method::HEAD)
+                && !out_body.is_end_stream()
+                && out_body.size_hint().exact().is_none()
+            {
+                out_headers.insert(
+                    header::TRANSFER_ENCODING,
+                    HeaderValue::from_static("chunked"),
+                );
+            }
 
             let mut builder = Request::builder().method(method.clone()).uri(target_uri);
             if let Some(h) = builder.headers_mut() {
                 *h = out_headers;
             }
-            let Ok(upstream_req) = builder.body(Full::new(body.clone())) else {
+            let Ok(upstream_req) = builder.body(out_body) else {
                 selected.record_outcome(false);
                 last_err_msg = "failed to build upstream request".to_string();
                 continue;
             };
 
-            let result = tokio::time::timeout(timeout, cluster.client.request(upstream_req)).await;
+            let client = if client_upgrade.is_some() {
+                &cluster.upgrade_client
+            } else {
+                &cluster.client
+            };
+            let result = send(client, upstream_req, &exchange, timeout).await;
+            // Of this attempt only: what came before it says nothing about the upstream.
+            let latency = exchange.upstream_time();
+            // Whatever the upstream made of it, a broken request is the client's fault.
+            if result.is_err()
+                && let Some(err) = exchange.failure()
+            {
+                (last_err_status, last_err_msg) = (body_error_status(err), err.to_string());
+                break;
+            }
             match result {
-                Ok(Ok(up_resp)) => {
-                    let (up_parts, up_body) = up_resp.into_parts();
-                    let status = up_parts.status;
+                Ok(mut up_resp) => {
+                    let status = up_resp.status();
                     let is_server_err = status.is_server_error();
-                    let body_bytes = match up_body.collect().await {
-                        Ok(c) => c.to_bytes(),
-                        Err(err) => {
-                            selected.record_outcome(false);
-                            last_err_status = StatusCode::BAD_GATEWAY;
-                            last_err_msg = format!("upstream body error: {err}");
-                            continue;
-                        }
-                    };
-
-                    selected.record_outcome(!is_server_err);
 
                     let should_retry = attempt + 1 < max_attempts
                         && retry_cfg
                             .is_some_and(|rc| rc.retry_on_statuses.contains(&status.as_u16()));
                     if should_retry {
+                        selected.response_started(exchange.client_wait());
+                        selected.record_outcome(!is_server_err);
                         if let Some(rc) = retry_cfg
                             && rc.backoff_ms > 0
                         {
@@ -374,9 +629,110 @@ impl ProxyEngine {
                         continue;
                     }
 
+                    let upgrade = if status == StatusCode::SWITCHING_PROTOCOLS {
+                        match client_upgrade.take() {
+                            Some(client) if is_websocket(up_resp.headers()) => {
+                                Some((client, hyper::upgrade::on(&mut up_resp)))
+                            }
+                            _ => {
+                                selected.record_outcome(false);
+                                last_err_status = StatusCode::BAD_GATEWAY;
+                                last_err_msg = "unexpected protocol switch by upstream".to_string();
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let (up_parts, up_body) = up_resp.into_parts();
+                    let public_url = selected.endpoint.public_url.clone();
+                    let announced = up_body.size_hint();
+                    let max_bytes = cluster.config.max_response_bytes;
+                    let long_lived = is_long_lived(&up_parts.headers);
+                    if !long_lived && announced.lower() > max_bytes as u64 {
+                        // The endpoint works; retrying would only fetch the same body again.
+                        selected.record_outcome(!is_server_err);
+                        last_err_status = StatusCode::BAD_GATEWAY;
+                        last_err_msg = ResponseBodyError::TooLarge.to_string();
+                        break;
+                    }
+
+                    let body = if let Some((client, upstream)) = upgrade {
+                        selected.response_started(exchange.client_wait());
+                        selected.record_outcome(true);
+                        record_latency(&mut permits, latency);
+                        let lease = UpstreamLease {
+                            selected,
+                            success: true,
+                            permits: std::mem::take(&mut permits),
+                        };
+                        server.tasks.spawn(tunnel::run(
+                            client,
+                            upstream,
+                            ctx.connection.clone(),
+                            lease,
+                        ));
+                        full(Bytes::new())
+                    } else {
+                        if long_lived {
+                            exchange.make_long_lived(server.stream_idle_timeout);
+                        }
+                        let up_body =
+                            ResponseBody::new(up_body, Arc::clone(&exchange), timeout, max_bytes);
+                        let small = announced
+                            .exact()
+                            .is_some_and(|n| n <= MAX_HELD_RESPONSE_BYTES);
+                        if small && !long_lived {
+                            match Buffered::read(up_body).await {
+                                Ok(held) => {
+                                    selected.record_outcome(!is_server_err);
+                                    if !is_server_err {
+                                        record_latency(&mut permits, latency);
+                                    }
+                                    held.to_body()
+                                }
+                                Err(err) => {
+                                    selected.record_outcome(false);
+                                    last_err_status = match err {
+                                        ResponseBodyError::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+                                        _ => StatusCode::BAD_GATEWAY,
+                                    };
+                                    last_err_msg = err.to_string();
+                                    continue;
+                                }
+                            }
+                        } else {
+                            selected.response_started(exchange.client_wait());
+                            if long_lived {
+                                // Its end may be hours away and says little about the endpoint.
+                                selected.record_outcome(!is_server_err);
+                            }
+                            if !is_server_err {
+                                record_latency(&mut permits, latency);
+                            }
+                            let lease = UpstreamLease {
+                                selected,
+                                success: !is_server_err,
+                                permits: std::mem::take(&mut permits),
+                            };
+                            up_body
+                                .stream_to(ctx.connection.clone(), lease)
+                                .map_err(Into::into)
+                                .boxed_unsync()
+                        }
+                    };
+
                     let mut resp_headers = up_parts.headers;
                     strip_hop_by_hop(&mut resp_headers);
-                    resp_headers.remove(header::CONTENT_LENGTH);
+                    // hyper adds it again where the length of the body is known. Without a
+                    // body it is information about the resource.
+                    if method != Method::HEAD && status != StatusCode::NOT_MODIFIED {
+                        resp_headers.remove(header::CONTENT_LENGTH);
+                    }
+                    if status == StatusCode::SWITCHING_PROTOCOLS {
+                        set_upgrade_headers(&mut resp_headers);
+                    }
                     for (k, v) in &route.config.response_headers_add {
                         if let (Ok(name), Ok(val)) = (
                             HeaderName::from_bytes(k.as_bytes()),
@@ -391,22 +747,53 @@ impl ProxyEngine {
                     if let Ok(v) = HeaderValue::from_str(&route.config.name) {
                         resp_headers.insert(HeaderName::from_static("x-aegis-route"), v);
                     }
-                    if let Ok(v) = HeaderValue::from_str(&ep_url) {
+                    if let Ok(v) = HeaderValue::from_str(&public_url) {
                         resp_headers.insert(HeaderName::from_static("x-aegis-upstream"), v);
                     }
                     apply_common_headers(&mut resp_headers, state.alt_svc_port, ctx.protocol);
 
-                    let mut builder = Response::builder().status(status);
-                    if let Some(rh) = builder.headers_mut() {
-                        *rh = resp_headers;
+                    let mut resp_status = status;
+                    if resp_status != StatusCode::SWITCHING_PROTOCOLS
+                        && !route.config.wasm_filters.is_empty()
+                    {
+                        match state
+                            .wasm_registry
+                            .run_response_headers(
+                                &route.config.wasm_filters,
+                                &method,
+                                &rewritten_pq,
+                                &mut resp_status,
+                                &mut resp_headers,
+                            )
+                            .await
+                        {
+                            Ok(outcome) => {
+                                record_wasm_stats(&self.metrics, outcome.stats);
+                            }
+                            Err(err) => {
+                                self.metrics
+                                    .wasm_filter_errors_total
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                warn!(route = %route.config.name, error = %err, "WASM response filter failed");
+                                final_resp = Some(plain_error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "wasm filter error",
+                                    &extra_resp_headers,
+                                    state.alt_svc_port,
+                                    ctx.protocol,
+                                ));
+                                break;
+                            }
+                        }
                     }
-                    let resp = builder
-                        .body(body_bytes)
-                        .unwrap_or_else(|_| Response::new(Bytes::new()));
-                    final_resp = Some((resp, ep_url));
+
+                    let mut resp = Response::new(body);
+                    *resp.status_mut() = resp_status;
+                    *resp.headers_mut() = resp_headers;
+                    final_resp = Some(resp);
                     break;
                 }
-                Ok(Err(err)) => {
+                Err(FetchError::Send(err)) => {
                     selected.record_outcome(false);
                     last_err_status = StatusCode::BAD_GATEWAY;
                     last_err_msg = format!("upstream connect/send error: {err}");
@@ -417,7 +804,7 @@ impl ProxyEngine {
                         tokio::time::sleep(Duration::from_millis(rc.backoff_ms)).await;
                     }
                 }
-                Err(_) => {
+                Err(FetchError::Timeout) => {
                     selected.record_outcome(false);
                     last_err_status = StatusCode::GATEWAY_TIMEOUT;
                     last_err_msg = "upstream request timed out".to_string();
@@ -431,30 +818,40 @@ impl ProxyEngine {
             }
         }
 
-        if let Some(p) = _route_permit.as_mut() {
-            p.complete();
-        }
-        if let Some(p) = _cluster_permit.as_mut() {
-            p.complete();
-        }
-        drop(_route_permit);
-        drop(_cluster_permit);
+        drop(permits);
 
         match final_resp {
-            Some((resp, _upstream)) => {
-                if let Some(shadow_cfg) = &route.config.shadow
+            Some(resp) => {
+                if shadowed
+                    && let Some(shadow_cfg) = &route.config.shadow
                     && let Some(shadow_cluster) = state.clusters.get(&shadow_cfg.cluster).cloned()
                 {
-                    spawn_shadow_request(
-                        Arc::clone(&self.metrics),
-                        route,
-                        shadow_cluster,
-                        method,
-                        rewritten_pq,
-                        headers,
-                        body,
-                        resp.status(),
-                    );
+                    let metrics = Arc::clone(&self.metrics);
+                    let status = resp.status();
+                    let mirror = move |body| {
+                        spawn_shadow_request(
+                            metrics,
+                            route,
+                            shadow_cluster,
+                            method,
+                            rewritten_pq,
+                            headers,
+                            body,
+                            status,
+                        );
+                    };
+                    match (shadow_copy, source) {
+                        (None, RequestSource::Held(held)) => mirror(held),
+                        (Some(copy), _) => {
+                            // The upstream may have answered before the body was complete.
+                            tokio::spawn(async move {
+                                if let Ok(body) = copy.await {
+                                    mirror(body);
+                                }
+                            });
+                        }
+                        (None, RequestSource::Stream(_)) => {}
+                    }
                 }
                 resp
             }
@@ -467,6 +864,157 @@ impl ProxyEngine {
             ),
         }
     }
+}
+
+/// Only for successful attempts: refused and failed ones can be over in no time.
+fn record_latency(permits: &mut [Option<ConcurrencyPermit>], latency: Duration) {
+    for permit in permits.iter_mut().flatten() {
+        permit.complete(latency);
+    }
+}
+
+/// Whether some upstream could take a segment of the path for `.` or `..`. Other spellings
+/// of the same characters count, and so do parameters, which some servers cut off first.
+fn has_dot_segment(path: &str) -> bool {
+    let path = path
+        .to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "/")
+        .replace("%3b", ";");
+    path.split(['/', '\\']).any(|segment| {
+        let name = segment.split_once(';').map_or(segment, |(name, _)| name);
+        matches!(name, "." | "..")
+    })
+}
+
+/// Replaces whatever the client claims about its certificate with what was verified.
+fn set_client_cert_headers(headers: &mut HeaderMap, cert: Option<&ClientCertIdentity>) {
+    headers.remove("x-client-cert-subject");
+    headers.remove("x-client-cert-cn");
+    headers.remove("x-client-cert-fingerprint");
+    let Some(id) = cert else {
+        return;
+    };
+    if let Ok(v) = HeaderValue::from_str(&id.subject) {
+        headers.insert(HeaderName::from_static("x-client-cert-subject"), v);
+    }
+    if let Some(cn) = &id.common_name
+        && let Ok(v) = HeaderValue::from_str(cn)
+    {
+        headers.insert(HeaderName::from_static("x-client-cert-cn"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&id.sha256_fingerprint) {
+        headers.insert(HeaderName::from_static("x-client-cert-fingerprint"), v);
+    }
+}
+
+/// Whether to mirror a request, as far as can be told before its body has passed.
+fn wants_shadow(route: &CompiledRoute, headers: &HeaderMap, source: &RequestSource) -> bool {
+    let Some(dispatcher) = &route.shadow_dispatcher else {
+        return false;
+    };
+    let min_len = match source {
+        RequestSource::Held(held) => held.data.len() as u64,
+        RequestSource::Stream(body) => body.size_hint().lower(),
+    };
+    let sample_key = dispatcher
+        .config
+        .sample_header
+        .as_deref()
+        .and_then(|h| headers.get(h))
+        .and_then(|v| v.to_str().ok());
+    min_len <= dispatcher.config.max_body_bytes as u64 && dispatcher.should_shadow(sample_key)
+}
+
+fn is_websocket(headers: &HeaderMap) -> bool {
+    has_valid_single(headers, "upgrade", |v| v.eq_ignore_ascii_case("websocket"))
+}
+
+/// Other protocols are not passed on: `h2c`, for one, would let a client past the checks
+/// that this proxy makes for each request.
+fn is_websocket_request(req: &Request<ProxyBody>, protocol: HttpProtocol) -> bool {
+    protocol == HttpProtocol::Http1
+        && req.version() == Version::HTTP_11
+        && req.method() == Method::GET
+        && req.body().is_end_stream()
+        && is_websocket(req.headers())
+        && req.headers().get_all(header::CONNECTION).iter().any(|v| {
+            v.to_str().is_ok_and(|v| {
+                v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        })
+}
+
+fn set_upgrade_headers(headers: &mut HeaderMap) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+}
+
+fn is_trusted(trusted: &[IpRange], ip: IpAddr) -> bool {
+    trusted.iter().any(|range| range.contains(ip))
+}
+
+/// The client's address and the `X-Forwarded-For` value to send upstream.
+///
+/// Each proxy appends the address it was contacted from, so the entries are read from
+/// the right, and the first one that is not a trusted proxy is the client. Whatever
+/// stands left of it was sent by the client and proves nothing.
+fn resolve_client(trusted: &[IpRange], peer: IpAddr, headers: &HeaderMap) -> (IpAddr, String) {
+    let mut chain: Vec<&str> = Vec::new();
+    // Proxies may add a line of their own instead of extending the existing one.
+    for line in headers.get_all("x-forwarded-for") {
+        match line.to_str() {
+            Ok(line) => chain.extend(line.split(',').map(str::trim).filter(|e| !e.is_empty())),
+            Err(_) => chain.clear(),
+        }
+    }
+    let mut client = peer;
+    for entry in chain.iter().rev() {
+        if !is_trusted(trusted, client) {
+            break;
+        }
+        let Some(ip) = parse_forwarded_ip(entry) else {
+            break;
+        };
+        client = ip;
+    }
+    let peer = peer.to_string();
+    chain.push(&peer);
+    (client, chain.join(", "))
+}
+
+/// Some proxies add the port, which IPv6 addresses need brackets for.
+fn parse_forwarded_ip(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse()
+        .ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        .or_else(|| entry.strip_prefix('[')?.strip_suffix(']')?.parse().ok())
+}
+
+/// Whether the header occurs exactly once, with a value that `valid` accepts.
+fn has_valid_single(headers: &HeaderMap, name: &str, valid: fn(&str) -> bool) -> bool {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().is_ok_and(valid),
+        _ => false,
+    }
+}
+
+fn is_http_scheme(value: &str) -> bool {
+    matches!(value, "http" | "https")
+}
+
+/// The authority grammar also allows user info, and commas as in a list of hosts.
+fn is_host_and_port(value: &str) -> bool {
+    if value.contains(['@', ',']) {
+        return false;
+    }
+    value
+        .parse::<Authority>()
+        .is_ok_and(|a| !a.host().is_empty() && (a.as_str() == a.host() || a.port_u16().is_some()))
 }
 
 fn build_rate_limit_key(
@@ -502,20 +1050,22 @@ fn is_idempotent(method: &Method) -> bool {
     )
 }
 
+fn rarely_has_body(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::DELETE | Method::OPTIONS
+    )
+}
+
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    if let Some(conn) = headers
-        .get(header::CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned)
-    {
-        for token in conn.split(',') {
-            let t = token.trim();
-            if !t.is_empty()
-                && let Ok(name) = HeaderName::from_bytes(t.as_bytes())
-            {
-                headers.remove(name);
-            }
-        }
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|b| *b == b','))
+        .filter_map(|token| HeaderName::from_bytes(token.trim_ascii()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
     }
     for h in HOP_BY_HOP_HEADERS {
         headers.remove(h);
@@ -539,13 +1089,95 @@ fn apply_common_headers(
     }
 }
 
+fn body_error_status(error: RequestBodyError) -> StatusCode {
+    match error {
+        RequestBodyError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        RequestBodyError::TimedOut => StatusCode::REQUEST_TIMEOUT,
+        RequestBodyError::Read => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn body_error(
+    error: RequestBodyError,
+    extra: &[(HeaderName, HeaderValue)],
+    alt_svc_port: Option<u16>,
+    protocol: HttpProtocol,
+) -> Response<ProxyBody> {
+    plain_error(
+        body_error_status(error),
+        &error.to_string(),
+        extra,
+        alt_svc_port,
+        protocol,
+    )
+}
+
+/// Answers a request whose body has not been used.
+async fn reject(
+    source: RequestSource,
+    status: StatusCode,
+    msg: &str,
+    extra: &[(HeaderName, HeaderValue)],
+    state: &RuntimeState,
+    ctx: &RequestContext,
+) -> Response<ProxyBody> {
+    match source.discard(ctx).await {
+        Ok(()) => plain_error(status, msg, extra, state.alt_svc_port, ctx.protocol),
+        Err(err) => body_error(err, extra, state.alt_svc_port, ctx.protocol),
+    }
+}
+
+async fn reject_local(
+    source: RequestSource,
+    status: StatusCode,
+    body: Bytes,
+    extra: &[(HeaderName, HeaderValue)],
+    state: &RuntimeState,
+    ctx: &RequestContext,
+) -> Response<ProxyBody> {
+    if let Err(err) = source.discard(ctx).await {
+        return body_error(err, extra, state.alt_svc_port, ctx.protocol);
+    }
+    let mut builder = Response::builder().status(status);
+    if !extra.iter().any(|(k, _)| k == header::CONTENT_TYPE) {
+        builder = builder.header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    }
+    if let Some(h) = builder.headers_mut() {
+        for (k, v) in extra {
+            h.insert(k.clone(), v.clone());
+        }
+        apply_common_headers(h, state.alt_svc_port, ctx.protocol);
+    }
+    builder
+        .body(full(body))
+        .unwrap_or_else(|_| Response::new(full(Bytes::new())))
+}
+
+fn record_wasm_stats(metrics: &MetricsRegistry, stats: FilterExecutionStats) {
+    if stats.invocations > 0 {
+        metrics
+            .wasm_filter_invocations_total
+            .fetch_add(stats.invocations, std::sync::atomic::Ordering::Relaxed);
+    }
+    if stats.errors > 0 {
+        metrics
+            .wasm_filter_errors_total
+            .fetch_add(stats.errors, std::sync::atomic::Ordering::Relaxed);
+    }
+    if stats.short_circuits > 0 {
+        metrics
+            .wasm_filter_short_circuits_total
+            .fetch_add(stats.short_circuits, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn plain_error(
     status: StatusCode,
     msg: &str,
     extra: &[(HeaderName, HeaderValue)],
     alt_svc_port: Option<u16>,
     protocol: HttpProtocol,
-) -> Response<Bytes> {
+) -> Response<ProxyBody> {
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
@@ -556,8 +1188,8 @@ fn plain_error(
         apply_common_headers(h, alt_svc_port, protocol);
     }
     builder
-        .body(Bytes::from(msg.to_string()))
-        .unwrap_or_else(|_| Response::new(Bytes::new()))
+        .body(full(Bytes::from(msg.to_string())))
+        .unwrap_or_else(|_| Response::new(full(Bytes::new())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -568,24 +1200,12 @@ pub(crate) fn spawn_shadow_request(
     method: Method,
     rewritten_pq: String,
     base_headers: HeaderMap,
-    body: Bytes,
+    body: Buffered,
     primary_status: StatusCode,
 ) {
     let Some(dispatcher) = route.shadow_dispatcher.clone() else {
         return;
     };
-    if body.len() > dispatcher.config.max_body_bytes {
-        return;
-    }
-    let sample_key = dispatcher
-        .config
-        .sample_header
-        .as_deref()
-        .and_then(|h| base_headers.get(h))
-        .and_then(|v| v.to_str().ok());
-    if !dispatcher.should_shadow(sample_key) {
-        return;
-    }
     let Some(slot) = dispatcher.try_acquire_slot() else {
         metrics
             .shadow_dropped_total
@@ -622,6 +1242,7 @@ pub(crate) fn spawn_shadow_request(
 
         let mut s_headers = base_headers;
         s_headers.remove(HOST);
+        s_headers.remove(header::CONTENT_LENGTH);
         s_headers.insert(
             HeaderName::from_static("x-aegis-shadow"),
             HeaderValue::from_static("true"),
@@ -642,7 +1263,7 @@ pub(crate) fn spawn_shadow_request(
         if let Some(h) = builder.headers_mut() {
             *h = s_headers;
         }
-        let Ok(s_req) = builder.body(Full::new(body)) else {
+        let Ok(s_req) = builder.body(body.to_body()) else {
             selected.record_outcome(false);
             dispatcher.record_error();
             metrics
@@ -656,10 +1277,10 @@ pub(crate) fn spawn_shadow_request(
             .shadow_requests_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        match tokio::time::timeout(timeout, shadow_cluster.client.request(s_req)).await {
-            Ok(Ok(resp)) => {
-                let s_status = resp.status();
-                let _ = resp.into_body().collect().await;
+        let max_response_bytes = shadow_cluster.config.max_response_bytes;
+        match fetch(&shadow_cluster.client, s_req, timeout, max_response_bytes).await {
+            Ok((parts, _)) => {
+                let s_status = parts.status;
                 selected.record_outcome(!s_status.is_server_error());
                 if s_status != primary_status {
                     dispatcher.record_status_mismatch();
@@ -674,7 +1295,7 @@ pub(crate) fn spawn_shadow_request(
                     );
                 }
             }
-            Ok(Err(err)) => {
+            Err(FetchError::Send(err)) => {
                 selected.record_outcome(false);
                 dispatcher.record_error();
                 metrics
@@ -682,7 +1303,7 @@ pub(crate) fn spawn_shadow_request(
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 warn!(route = %route_name, error = %err, "shadow request failed");
             }
-            Err(_) => {
+            Err(FetchError::Timeout) => {
                 selected.record_outcome(false);
                 dispatcher.record_error();
                 metrics
@@ -692,4 +1313,96 @@ pub(crate) fn spawn_shadow_request(
             }
         }
     });
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_segments_are_found_in_every_spelling() {
+        for path in [
+            "/..",
+            "/api/../internal",
+            "/api/./x",
+            "/api/%2e%2E/x",
+            "/api/.%2e",
+            "/api%2f..%2Fx",
+            "/api/..%5cx",
+            "/api\\..\\x",
+            "/api/..;v=1/x",
+            "/api/..%3bv=1/x",
+        ] {
+            assert!(has_dot_segment(path), "{path}");
+        }
+        for path in [
+            "/",
+            "*",
+            "/a/...",
+            "/a/.b/c.",
+            "/a..b/%2e%2ex",
+            "/a//b",
+            "/a%2Fb;..",
+        ] {
+            assert!(!has_dot_segment(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn client_is_the_last_address_that_is_not_a_trusted_proxy() {
+        let trusted: Vec<IpRange> = vec!["10.0.0.0/8".parse().unwrap(), "fd00::1".parse().unwrap()];
+        let resolve = |peer: &str, lines: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append("x-forwarded-for", HeaderValue::from_bytes(line).unwrap());
+            }
+            let (ip, xff) = resolve_client(&trusted, peer.parse().unwrap(), &headers);
+            (ip.to_string(), xff)
+        };
+        let cases: [(&str, &[&[u8]], &str, &str); 9] = [
+            ("10.0.0.1", &[], "10.0.0.1", "10.0.0.1"),
+            ("10.0.0.1", &[b"1.1.1.1"], "1.1.1.1", "1.1.1.1, 10.0.0.1"),
+            (
+                "10.0.0.1",
+                &[b"6.6.6.6, 1.1.1.1, 10.0.0.2"],
+                "1.1.1.1",
+                "6.6.6.6, 1.1.1.1, 10.0.0.2, 10.0.0.1",
+            ),
+            (
+                "10.0.0.1",
+                &[b"6.6.6.6", b"1.1.1.1"],
+                "1.1.1.1",
+                "6.6.6.6, 1.1.1.1, 10.0.0.1",
+            ),
+            (
+                "10.0.0.1",
+                &[b"6.6.6.6, unknown"],
+                "10.0.0.1",
+                "6.6.6.6, unknown, 10.0.0.1",
+            ),
+            ("10.0.0.1", &[b"6.6.6.6", b"\xff"], "10.0.0.1", "10.0.0.1"),
+            (
+                "10.0.0.1",
+                &[b"1.1.1.1:4711"],
+                "1.1.1.1",
+                "1.1.1.1:4711, 10.0.0.1",
+            ),
+            (
+                "fd00::1",
+                &[b"[2001:db8::1]:4711"],
+                "2001:db8::1",
+                "[2001:db8::1]:4711, fd00::1",
+            ),
+            (
+                "::ffff:10.0.0.1",
+                &[b"10.0.0.3"],
+                "10.0.0.3",
+                "10.0.0.3, ::ffff:10.0.0.1",
+            ),
+        ];
+        for (peer, lines, client, xff) in cases {
+            assert_eq!(resolve(peer, lines), (client.to_string(), xff.to_string()));
+        }
+    }
 }

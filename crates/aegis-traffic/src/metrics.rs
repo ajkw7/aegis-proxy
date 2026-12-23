@@ -19,6 +19,9 @@ pub struct MetricsRegistry {
     pub shadow_status_mismatch_total: AtomicU64,
     pub config_reload_total: AtomicU64,
     pub config_reload_errors_total: AtomicU64,
+    pub wasm_filter_invocations_total: AtomicU64,
+    pub wasm_filter_short_circuits_total: AtomicU64,
+    pub wasm_filter_errors_total: AtomicU64,
     pub config_generation: AtomicU64,
     pub active_connections: AtomicI64,
     latency_buckets: [AtomicU64; 10],
@@ -48,6 +51,9 @@ impl MetricsRegistry {
             shadow_status_mismatch_total: AtomicU64::new(0),
             config_reload_total: AtomicU64::new(0),
             config_reload_errors_total: AtomicU64::new(0),
+            wasm_filter_invocations_total: AtomicU64::new(0),
+            wasm_filter_short_circuits_total: AtomicU64::new(0),
+            wasm_filter_errors_total: AtomicU64::new(0),
             config_generation: AtomicU64::new(1),
             active_connections: AtomicI64::new(0),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -163,6 +169,19 @@ impl MetricsRegistry {
             (
                 "aegis_config_reload_errors_total",
                 self.config_reload_errors_total.load(Ordering::Relaxed),
+            ),
+            (
+                "aegis_wasm_filter_invocations_total",
+                self.wasm_filter_invocations_total.load(Ordering::Relaxed),
+            ),
+            (
+                "aegis_wasm_filter_short_circuits_total",
+                self.wasm_filter_short_circuits_total
+                    .load(Ordering::Relaxed),
+            ),
+            (
+                "aegis_wasm_filter_errors_total",
+                self.wasm_filter_errors_total.load(Ordering::Relaxed),
             ),
         ];
         for (name, val) in counters {

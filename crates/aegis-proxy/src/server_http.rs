@@ -1,8 +1,9 @@
+use crate::connection::{ClientConnection, ServerContext, TrackedIo, drive_connection};
 use crate::pipeline::{HttpProtocol, ProxyEngine, RequestContext};
 use crate::tls::{ClientCertIdentity, extract_client_identity};
-use bytes::Bytes;
-use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use arc_swap::ArcSwap;
+use http::Request;
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -10,25 +11,23 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
-use tokio_util::sync::CancellationToken;
+use tokio::time::timeout;
+use tokio_rustls::LazyConfigAcceptor;
 use tracing::{debug, warn};
 
 pub async fn bind_and_serve_http(
     addr: &str,
     engine: Arc<ProxyEngine>,
-    max_body_bytes: usize,
-    cancel: CancellationToken,
+    ctx: ServerContext,
 ) -> Result<SocketAddr, std::io::Error> {
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
 
-    tokio::spawn(async move {
+    ctx.tasks.clone().spawn(async move {
         loop {
             let accept_res = tokio::select! {
-                () = cancel.cancelled() => return,
+                () = ctx.drain.cancelled() => return,
                 res = listener.accept() => res,
             };
             let (stream, peer_addr) = match accept_res {
@@ -38,17 +37,24 @@ pub async fn bind_and_serve_http(
                     continue;
                 }
             };
+            let Some(slot) = ctx.try_slot() else {
+                continue;
+            };
             let _ = stream.set_nodelay(true);
             let engine = Arc::clone(&engine);
-            let cancel_conn = cancel.clone();
+            let conn_ctx = ctx.clone();
 
-            tokio::spawn(async move {
-                let metrics_conn = Arc::clone(&engine.metrics);
-                metrics_conn.active_connections.fetch_add(1, Ordering::Relaxed);
-                let io = TokioIo::new(stream);
+            ctx.tasks.spawn(async move {
+                let conn =
+                    ClientConnection::new(conn_ctx.clone(), slot, Arc::clone(&engine.metrics));
+                let activity = Arc::clone(&conn.activity);
+                let io = TokioIo::new(TrackedIo::http(stream, Arc::clone(&activity)));
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let engine = Arc::clone(&engine);
+                    let connection = conn.clone();
+                    let active = conn.begin_request();
                     async move {
+                        let _active = active;
                         let proto = if req.version() == http::Version::HTTP_2 {
                             HttpProtocol::Http2
                         } else {
@@ -56,30 +62,19 @@ pub async fn bind_and_serve_http(
                         };
                         let ctx = RequestContext {
                             protocol: proto,
+                            tls: false,
                             client_addr: peer_addr,
                             client_cert: None,
+                            connection,
                         };
-                        Ok::<Response<Full<Bytes>>, Infallible>(
-                            handle_hyper_request(engine, req, ctx, max_body_bytes).await,
-                        )
+                        let req = req.map(|body| body.map_err(Into::into).boxed_unsync());
+                        Ok::<_, Infallible>(engine.handle_request(req, ctx).await)
                     }
                 });
 
                 let builder = AutoBuilder::new(TokioExecutor::new());
-                let conn = builder.serve_connection_with_upgrades(io, svc);
-                tokio::pin!(conn);
-                tokio::select! {
-                    res = &mut conn => {
-                        if let Err(err) = res {
-                            debug!(error = %err, "HTTP connection closed with error");
-                        }
-                    }
-                    () = cancel_conn.cancelled() => {
-                        conn.as_mut().graceful_shutdown();
-                        let _ = conn.await;
-                    }
-                }
-                metrics_conn.active_connections.fetch_sub(1, Ordering::Relaxed);
+                let http = builder.serve_connection_with_upgrades(io, svc);
+                drive_connection(http, &activity, &conn_ctx).await;
             });
         }
     });
@@ -89,19 +84,17 @@ pub async fn bind_and_serve_http(
 
 pub async fn bind_and_serve_https(
     addr: &str,
-    tls_config: Arc<rustls::ServerConfig>,
+    tls_config: Arc<ArcSwap<rustls::ServerConfig>>,
     engine: Arc<ProxyEngine>,
-    max_body_bytes: usize,
-    cancel: CancellationToken,
+    ctx: ServerContext,
 ) -> Result<SocketAddr, std::io::Error> {
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    let acceptor = TlsAcceptor::from(tls_config);
 
-    tokio::spawn(async move {
+    ctx.tasks.clone().spawn(async move {
         loop {
             let accept_res = tokio::select! {
-                () = cancel.cancelled() => return,
+                () = ctx.drain.cancelled() => return,
                 res = listener.accept() => res,
             };
             let (stream, peer_addr) = match accept_res {
@@ -111,16 +104,33 @@ pub async fn bind_and_serve_https(
                     continue;
                 }
             };
+            let Some(slot) = ctx.try_slot() else {
+                continue;
+            };
             let _ = stream.set_nodelay(true);
-            let acceptor = acceptor.clone();
+            let tls_config = Arc::clone(&tls_config);
             let engine = Arc::clone(&engine);
-            let cancel_conn = cancel.clone();
+            let conn_ctx = ctx.clone();
 
-            tokio::spawn(async move {
-                let tls_stream = match acceptor.accept(stream).await {
-                    Ok(s) => s,
-                    Err(err) => {
+            ctx.tasks.spawn(async move {
+                let accept = async {
+                    let hello = LazyConfigAcceptor::new(Default::default(), stream).await?;
+                    // Not before the client asks to resume a session, which a reload may
+                    // have ruled out in the meantime.
+                    hello.into_stream(tls_config.load_full()).await
+                };
+                let handshake = tokio::select! {
+                    res = timeout(conn_ctx.tls_handshake_timeout, accept) => res,
+                    () = conn_ctx.drain.cancelled() => return,
+                };
+                let tls_stream = match handshake {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
                         debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!(peer = %peer_addr, "TLS handshake timed out");
                         return;
                     }
                 };
@@ -135,65 +145,35 @@ pub async fn bind_and_serve_https(
                     .peer_certificates()
                     .and_then(extract_client_identity);
 
-                let metrics_conn = Arc::clone(&engine.metrics);
-                metrics_conn.active_connections.fetch_add(1, Ordering::Relaxed);
-
-                let io = TokioIo::new(tls_stream);
+                let conn =
+                    ClientConnection::new(conn_ctx.clone(), slot, Arc::clone(&engine.metrics));
+                let activity = Arc::clone(&conn.activity);
+                let io = TokioIo::new(TrackedIo::http(tls_stream, Arc::clone(&activity)));
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let engine = Arc::clone(&engine);
                     let cert = client_cert.clone();
+                    let connection = conn.clone();
+                    let active = conn.begin_request();
                     async move {
+                        let _active = active;
                         let ctx = RequestContext {
                             protocol,
+                            tls: true,
                             client_addr: peer_addr,
                             client_cert: cert,
+                            connection,
                         };
-                        Ok::<Response<Full<Bytes>>, Infallible>(
-                            handle_hyper_request(engine, req, ctx, max_body_bytes).await,
-                        )
+                        let req = req.map(|body| body.map_err(Into::into).boxed_unsync());
+                        Ok::<_, Infallible>(engine.handle_request(req, ctx).await)
                     }
                 });
 
                 let builder = AutoBuilder::new(TokioExecutor::new());
-                let conn = builder.serve_connection_with_upgrades(io, svc);
-                tokio::pin!(conn);
-                tokio::select! {
-                    res = &mut conn => {
-                        if let Err(err) = res {
-                            debug!(error = %err, "HTTPS connection closed with error");
-                        }
-                    }
-                    () = cancel_conn.cancelled() => {
-                        conn.as_mut().graceful_shutdown();
-                        let _ = conn.await;
-                    }
-                }
-                metrics_conn.active_connections.fetch_sub(1, Ordering::Relaxed);
+                let http = builder.serve_connection_with_upgrades(io, svc);
+                drive_connection(http, &activity, &conn_ctx).await;
             });
         }
     });
 
     Ok(local_addr)
-}
-
-async fn handle_hyper_request(
-    engine: Arc<ProxyEngine>,
-    req: Request<Incoming>,
-    ctx: RequestContext,
-    max_body_bytes: usize,
-) -> Response<Full<Bytes>> {
-    let (parts, incoming) = req.into_parts();
-    let collected = match Limited::new(incoming, max_body_bytes).collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .body(Full::new(Bytes::from_static(b"request body too large")))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
-        }
-    };
-    let buffered = Request::from_parts(parts, collected);
-    let resp = engine.handle_request(buffered, ctx).await;
-    let (r_parts, r_body) = resp.into_parts();
-    Response::from_parts(r_parts, Full::new(r_body))
 }

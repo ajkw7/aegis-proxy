@@ -3,9 +3,11 @@ resolver = "2"
 members = [
     "crates/aegis-config",
     "crates/aegis-traffic",
+    "crates/aegis-wasm",
     "crates/aegis-proxy",
     "crates/aegis-cli",
 ]
+exclude = ["crates/aegis-wasm/test-guest"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +17,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 aegis-config = { path = "crates/aegis-config" }
 aegis-traffic = { path = "crates/aegis-traffic" }
+aegis-wasm = { path = "crates/aegis-wasm" }
 aegis-proxy = { path = "crates/aegis-proxy" }
 
 anyhow = "1"
@@ -39,7 +42,6 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-pemfile = "2"
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -53,12 +55,15 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "wat", "std", "async", "component-model"] }
+wasmtime-wasi = "52"
 webpki-roots = "0.26"
 x509-parser = "0.18"
 
 [workspace.lints.rust]
 warnings = "deny"
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)'] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

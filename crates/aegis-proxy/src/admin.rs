@@ -2,14 +2,17 @@ use crate::runtime::ProxyRuntime;
 use aegis_config::parse_config_str;
 use aegis_traffic::{ConcurrencySnapshot, EndpointSnapshot, RateLimitSyncPayload, ShadowSnapshot};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -33,22 +36,27 @@ struct StatsResponse {
     active_connections: i64,
 }
 
-pub async fn bind_and_serve_admin(
-    addr: &str,
-    runtime: Arc<ProxyRuntime>,
-    cancel: CancellationToken,
-) -> Result<SocketAddr, std::io::Error> {
-    let listener = TcpListener::bind(addr).await?;
-    let local_addr = listener.local_addr()?;
-
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
+pub fn serve_admin(listener: TcpListener, runtime: Arc<ProxyRuntime>, cancel: CancellationToken) {
+    let admin = Router::new()
         .route("/metrics", get(metrics))
         .route("/admin/config", get(get_config))
         .route("/admin/stats", get(get_stats))
         .route("/admin/reload", post(reload))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&runtime),
+            require_admin_token,
+        ));
+    let peer = Router::new()
         .route("/internal/ratelimit/sync", post(ratelimit_sync))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&runtime),
+            require_peer_token,
+        ));
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .merge(admin)
+        .merge(peer)
         .with_state(runtime);
 
     tokio::spawn(async move {
@@ -57,8 +65,86 @@ pub async fn bind_and_serve_admin(
         });
         let _ = server.await;
     });
+}
 
-    Ok(local_addr)
+async fn require_admin_token(
+    State(rt): State<Arc<ProxyRuntime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let state = rt.state.load_full();
+    let expected = state.config.listeners.admin_token.as_deref();
+    if !is_authorized(expected, rt.admin_on_loopback(), req.headers()) {
+        return unauthorized();
+    }
+    next.run(req).await
+}
+
+async fn require_peer_token(
+    State(rt): State<Arc<ProxyRuntime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let state = rt.state.load_full();
+    let expected = state.config.peer_sync_token();
+    if !is_authorized(expected, rt.admin_on_loopback(), req.headers()) {
+        return unauthorized();
+    }
+    next.run(req).await
+}
+
+/// Without a configured token only a loopback listener may be used, and not by web
+/// pages: a browser on this machine reaches it too, and adds `Origin` to every
+/// cross-site request that could change something. `Host` must name this machine too,
+/// because a page whose own DNS name points here (DNS rebinding) sends no `Origin`.
+fn is_authorized(expected: Option<&str>, on_loopback: bool, headers: &HeaderMap) -> bool {
+    let Some(expected) = expected else {
+        return on_loopback && !headers.contains_key(header::ORIGIN) && host_is_loopback(headers);
+    };
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
+        .is_some_and(|provided| constant_time_eq(provided, expected.as_bytes()))
+}
+
+/// Whether every `Host` header is `localhost` or a loopback address, with any port. Browsers
+/// always send one, so a request without it is not from a web page.
+fn host_is_loopback(headers: &HeaderMap) -> bool {
+    headers.get_all(header::HOST).iter().all(|value| {
+        let Some(authority) = value
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<Authority>().ok())
+        else {
+            return false;
+        };
+        let host = authority.host();
+        let ip = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        host.eq_ignore_ascii_case("localhost")
+            || ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+/// Compares digests so that timing reveals neither the content nor the length of the token.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let (a, b) = (Sha256::digest(a), Sha256::digest(b));
+    let diff = a
+        .iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(serde_json::json!({ "error": "unauthorized" })),
+    )
+        .into_response()
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -67,10 +153,15 @@ async fn healthz() -> impl IntoResponse {
 
 async fn readyz(State(rt): State<Arc<ProxyRuntime>>) -> impl IntoResponse {
     let state = rt.state.load_full();
+    let (code, status) = if rt.shutdown.is_cancelled() {
+        (StatusCode::SERVICE_UNAVAILABLE, "draining")
+    } else {
+        (StatusCode::OK, "ready")
+    };
     (
-        StatusCode::OK,
+        code,
         Json(serde_json::json!({
-            "status": "ready",
+            "status": status,
             "generation": state.generation,
         })),
     )
@@ -95,7 +186,7 @@ async fn get_config(State(rt): State<Arc<ProxyRuntime>>) -> impl IntoResponse {
         StatusCode::OK,
         Json(serde_json::json!({
             "generation": state.generation,
-            "config": state.config,
+            "config": state.config.redacted(),
         })),
     )
 }
@@ -196,31 +287,59 @@ async fn reload(
 
 async fn ratelimit_sync(
     State(rt): State<Arc<ProxyRuntime>>,
-    headers: HeaderMap,
     Json(payload): Json<RateLimitSyncPayload>,
 ) -> impl IntoResponse {
     let state = rt.state.load_full();
-    if let Some(rl_cfg) = &state.config.rate_limit
-        && let aegis_config::RateLimitBackendConfig::PeerSync {
-            auth_token: Some(expected),
-            ..
-        } = &rl_cfg.backend
-    {
-        let provided = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
-        if provided != Some(expected.as_str()) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "unauthorized" })),
-            );
-        }
-    }
-
     if let Some(peer_limiter) = state.rate_limiter.as_peer_sync() {
         peer_limiter.merge_payload(&payload);
     }
 
     (StatusCode::OK, Json(serde_json::json!({ "merged": true })))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_token_is_only_allowed_on_loopback() {
+        let mut headers = HeaderMap::new();
+        assert!(is_authorized(None, true, &headers));
+        assert!(!is_authorized(None, false, &headers));
+        assert!(!is_authorized(Some("tok"), true, &headers));
+
+        for origin in ["https://evil.example", "http://127.0.0.1:9090", "null"] {
+            let mut from_page = HeaderMap::new();
+            from_page.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(!is_authorized(None, true, &from_page));
+            from_page.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+            assert!(is_authorized(Some("tok"), true, &from_page));
+        }
+
+        for (host, allowed) in [
+            ("127.0.0.1:9090", true),
+            ("localhost:9090", true),
+            ("LOCALHOST", true),
+            ("[::1]:9090", true),
+            ("evil.example:9090", false),
+            ("localhost.evil.example", false),
+            ("127.0.0.1.evil.example", false),
+            ("192.168.1.5:9090", false),
+            ("", false),
+        ] {
+            let mut named = HeaderMap::new();
+            named.insert(header::HOST, host.parse().unwrap());
+            assert_eq!(is_authorized(None, true, &named), allowed, "{host}");
+            named.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+            assert!(is_authorized(Some("tok"), true, &named), "{host}");
+        }
+
+        headers.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+        assert!(is_authorized(Some("tok"), false, &headers));
+        assert!(!is_authorized(Some("token"), false, &headers));
+        assert!(!is_authorized(None, false, &headers));
+        headers.insert(header::AUTHORIZATION, "tok".parse().unwrap());
+        assert!(!is_authorized(Some("tok"), false, &headers));
+    }
 }

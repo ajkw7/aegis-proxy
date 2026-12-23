@@ -1,7 +1,11 @@
+pub mod ip_range;
+pub mod redact;
 pub mod schema;
 pub mod validate;
 pub mod watcher;
 
+pub use ip_range::IpRange;
+pub use redact::{REDACTED, redacted_url};
 pub use schema::*;
 pub use validate::ConfigError;
 pub use watcher::{ConfigWatcher, ReloadTrigger, load_config_from_path, parse_config_str};
@@ -73,12 +77,155 @@ key_by = { type = "header", value = "x-api-key" }
     }
 
     #[test]
+    fn shipped_example_is_valid() {
+        parse_config_str(include_str!("../../../examples/aegis.toml"), false).unwrap();
+    }
+
+    #[test]
+    fn reject_unknown_fields() {
+        let base = "[listeners]\nhttp_addr = \"127.0.0.1:0\"\n";
+        let cluster = "[[clusters]]\nname = \"c\"\nendpoints = [{ url = \"http://h\" }]\n";
+        let route = "[[routes]]\nname = \"r\"\nbackends = [{ cluster = \"c\" }]\n";
+        let full = format!("{base}{cluster}{route}");
+        parse_config_str(&full, false).unwrap();
+        for bad in [
+            format!("typo = 1\n{full}"),
+            format!("{base}typo = 1\n"),
+            format!("{base}[listeners.limits]\ntypo = 1\n"),
+            format!("{base}[tls]\ncert_path = \"c\"\nkey_path = \"k\"\ntypo = 1\n"),
+            format!("{base}[rate_limit]\ntypo = 1\nbackend = {{ type = \"local\" }}\n"),
+            format!("{base}[rate_limit.backend]\ntype = \"local\"\ntypo = 1\n"),
+            format!("{base}[rate_limit.backend]\ntype = \"peer_sync\"\ntypo = 1\n"),
+            format!("{base}{cluster}typo = 1\n"),
+            format!("{base}{}", cluster.replace("\" }]", "\", typo = 1 }]")),
+            format!("{base}{cluster}tls = {{ typo = 1 }}\n"),
+            format!("{base}{cluster}health_check = {{ path = \"/\", typo = 1 }}\n"),
+            format!("{base}{cluster}circuit_breaker = {{ typo = 1 }}\n"),
+            format!("{base}{cluster}concurrency_limit = {{ typo = 1 }}\n"),
+            format!("{full}typo = 1\n"),
+            format!(
+                "{base}{cluster}{}",
+                route.replace("\" }]", "\", typo = 1 }]")
+            ),
+            format!("{full}path_match = {{ type = \"prefix\", value = \"/\", typo = 1 }}\n"),
+            format!("{full}retries = {{ typo = 1 }}\n"),
+            format!("{full}shadow = {{ cluster = \"c\", percentage = 1.0, typo = 1 }}\n"),
+            format!("{full}[routes.rate_limit]\nrequests_per_second = 1.0\nburst = 1\ntypo = 1\n"),
+        ] {
+            let err = parse_config_str(&bad, false).unwrap_err().to_string();
+            assert!(err.contains("typo"), "{bad}\n{err}");
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_are_addresses_or_ranges() {
+        let toml = |v: &str| {
+            format!("[listeners]\nhttp_addr = \"127.0.0.1:0\"\ntrusted_proxies = [\"{v}\"]\n")
+        };
+        for good in ["10.0.0.1", "10.0.0.0/8", "0.0.0.0/0", "::1", "fd00::/8"] {
+            parse_config_str(&toml(good), false).unwrap();
+        }
+        for bad in [
+            "",
+            "proxy.internal",
+            "10.0.0.0/33",
+            "fd00::/129",
+            "10.0.0.0/",
+            "10.0.0.0/-1",
+        ] {
+            let err = parse_config_str(&toml(bad), false).unwrap_err();
+            assert!(err.to_string().contains("trusted_proxies"), "{bad}: {err}");
+        }
+
+        let contains = |range: &str, ip: &str| {
+            range
+                .parse::<IpRange>()
+                .unwrap()
+                .contains(ip.parse().unwrap())
+        };
+        assert!(contains("10.1.2.3", "10.1.2.3"));
+        assert!(!contains("10.1.2.3", "10.1.2.4"));
+        assert!(contains("10.1.2.3/8", "10.200.0.1"));
+        assert!(contains("10.0.0.0/8", "::ffff:10.0.0.1"));
+        assert!(!contains("10.0.0.0/8", "11.0.0.1"));
+        assert!(contains("0.0.0.0/0", "8.8.8.8"));
+        assert!(!contains("0.0.0.0/0", "2001:db8::1"));
+        assert!(contains("fd00::/8", "fd12::1"));
+        assert!(!contains("fd00::/8", "fe80::1"));
+    }
+
+    #[test]
     fn reject_missing_listeners() {
         let toml = r#"
 [listeners]
 "#;
         let err = parse_config_str(toml, false).unwrap_err();
         assert!(err.to_string().contains("at least one listener"));
+    }
+
+    fn admin_toml(addr: &str, extra: &str) -> String {
+        format!("[listeners]\nhttp_addr = \"127.0.0.1:8080\"\nadmin_addr = \"{addr}\"\n{extra}")
+    }
+
+    #[test]
+    fn non_loopback_admin_bind_requires_tokens() {
+        for addr in ["127.0.0.1:9090", "[::1]:9090", "localhost:9090"] {
+            parse_config_str(&admin_toml(addr, ""), false).unwrap();
+        }
+        for addr in [
+            "0.0.0.0:9090",
+            "[::]:9090",
+            "10.0.0.2:9090",
+            "admin.internal:9090",
+        ] {
+            let err = parse_config_str(&admin_toml(addr, ""), false).unwrap_err();
+            assert!(
+                err.to_string().contains("admin_token is required"),
+                "{addr}: {err}"
+            );
+            parse_config_str(&admin_toml(addr, "admin_token = \"a\""), false).unwrap();
+        }
+        let blank = parse_config_str(&admin_toml("0.0.0.0:9090", "admin_token = \" \""), false);
+        assert!(blank.unwrap_err().to_string().contains("must not be empty"));
+
+        let peer = "admin_token = \"a\"\n[rate_limit.backend]\ntype = \"peer_sync\"\n";
+        let err = parse_config_str(&admin_toml("0.0.0.0:9090", peer), false).unwrap_err();
+        assert!(err.to_string().contains("auth_token is required"));
+        let same = format!("{peer}auth_token = \"a\"\n");
+        let err = parse_config_str(&admin_toml("0.0.0.0:9090", &same), false).unwrap_err();
+        assert!(err.to_string().contains("must differ"));
+        let own = format!("{peer}auth_token = \"b\"\n");
+        parse_config_str(&admin_toml("0.0.0.0:9090", &own), false).unwrap();
+    }
+
+    #[test]
+    fn redacted_config_hides_secrets_and_cannot_be_loaded_back() {
+        let toml = r#"
+[listeners]
+http_addr = "127.0.0.1:8080"
+admin_token = "s3cret-admin"
+[rate_limit.backend]
+type = "redis"
+url = "redis://user:s3cret-redis@127.0.0.1:6379/0"
+[[clusters]]
+name = "c"
+endpoints = [{ url = "http://u:s3cret-ep@127.0.0.1:3001" }, { url = "http://127.0.0.1:3002" }]
+[[routes]]
+name = "r"
+request_headers_add = { authorization = "Bearer s3cret-hdr" }
+backends = [{ cluster = "c" }]
+[routes.shadow]
+cluster = "c"
+percentage = 1.0
+headers_add = { x-key = "s3cret-shadow" }
+"#;
+        let cfg = parse_config_str(toml, false).unwrap();
+        let json = serde_json::to_string(&cfg.redacted()).unwrap();
+        assert!(!json.contains("s3cret"), "{json}");
+        assert!(json.contains("127.0.0.1:6379"));
+        assert!(json.contains("http://127.0.0.1:3002\""));
+        let err = parse_config_str(&json, true).unwrap_err();
+        assert!(err.to_string().contains("redacted"), "{err}");
     }
 
     #[test]
@@ -120,6 +267,30 @@ max_in_flight = 0
         assert!(msg.contains("unknown cluster 'missing-shadow'"));
         assert!(msg.contains("shadow.percentage"));
         assert!(msg.contains("shadow.max_in_flight"));
+    }
+
+    #[test]
+    fn reject_invalid_methods() {
+        let toml = |methods: &str| {
+            format!(
+                r#"
+[listeners]
+http_addr = "127.0.0.1:8080"
+[[clusters]]
+name = "ok"
+endpoints = [{{ url = "http://127.0.0.1:3001" }}]
+[[routes]]
+name = "r1"
+methods = {methods}
+backends = [{{ cluster = "ok" }}]
+"#
+            )
+        };
+        parse_config_str(&toml(r#"["GET", " post ", "M-SEARCH"]"#), false).unwrap();
+        for bad in [r#"["GET POST"]"#, r#"["GET,POST"]"#, r#"[""]"#] {
+            let err = parse_config_str(&toml(bad), false).unwrap_err();
+            assert!(err.to_string().contains("invalid method"), "{bad}: {err}");
+        }
     }
 
     #[test]

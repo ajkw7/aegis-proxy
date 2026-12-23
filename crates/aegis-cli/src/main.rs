@@ -3,8 +3,7 @@ use aegis_proxy::ProxyRuntime;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser)]
 #[command(
@@ -44,6 +43,7 @@ http_addr = "127.0.0.1:8080"
 # https_addr = "127.0.0.1:8443"
 # http3_addr = "127.0.0.1:8443"
 admin_addr = "127.0.0.1:9090"
+# admin_token = "admin-secret" # required unless admin_addr is loopback
 drain_timeout_ms = 15000
 
 # [tls]
@@ -133,7 +133,6 @@ async fn main() -> Result<()> {
         }
         Command::Run { config } => {
             let cfg = load_config_from_path(&config)?;
-            let drain_ms = cfg.listeners.drain_timeout_ms;
             let runtime = ProxyRuntime::start(cfg, Some(config)).await?;
             info!(
                 http = ?runtime.bound_addrs.http,
@@ -143,11 +142,42 @@ async fn main() -> Result<()> {
                 "aegis-proxy ready"
             );
 
-            tokio::signal::ctrl_c().await?;
+            shutdown_signal().await?;
             info!("shutdown signal received; draining connections");
             runtime.trigger_shutdown();
-            tokio::time::sleep(Duration::from_millis(drain_ms.min(500))).await;
+            tokio::select! {
+                () = runtime.wait_stopped() => info!("drained"),
+                res = shutdown_signal() => {
+                    res?;
+                    warn!("second shutdown signal received; exiting without draining");
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Ctrl+C, or SIGTERM as sent by service managers and container runtimes.
+#[cfg(unix)]
+async fn shutdown_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => res,
+        _ = term.recv() => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    #[test]
+    fn starter_config_is_valid() {
+        aegis_config::parse_config_str(super::STARTER_CONFIG, false).unwrap();
+    }
 }

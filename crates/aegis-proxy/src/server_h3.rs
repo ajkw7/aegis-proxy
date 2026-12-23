@@ -1,21 +1,34 @@
+use crate::body::BodyError;
+use crate::connection::{Activity, ClientConnection, ServerContext};
 use crate::error::ProxyError;
 use crate::pipeline::{HttpProtocol, ProxyEngine, RequestContext};
+use crate::quic;
 use crate::tls::{ClientCertIdentity, extract_client_identity};
-use bytes::{Buf, Bytes, BytesMut};
-use http::{Request, Response, StatusCode};
+use bytes::{Buf, Bytes};
+use h3::error::{Code, StreamError};
+use h3::server::RequestStream;
+use http::{HeaderMap, Response, header};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, SizeHint};
 use rustls::pki_types::CertificateDer;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+use tokio::time::timeout;
+use tokio_util::task::TaskTracker;
+use tracing::debug;
+
+/// How long a drained connection waits for the client to receive the last response:
+/// closing a QUIC connection discards data that has not been acknowledged.
+const CLOSE_LINGER: Duration = Duration::from_secs(1);
 
 pub async fn bind_and_serve_http3(
     addr: &str,
     quic_server_config: quinn::ServerConfig,
     engine: Arc<ProxyEngine>,
-    max_body_bytes: usize,
-    cancel: CancellationToken,
+    ctx: ServerContext,
 ) -> Result<(SocketAddr, quinn::Endpoint), ProxyError> {
     let bind_addr: SocketAddr = addr
         .parse()
@@ -24,11 +37,11 @@ pub async fn bind_and_serve_http3(
     let local_addr = endpoint.local_addr()?;
     let accept_endpoint = endpoint.clone();
 
-    tokio::spawn(async move {
+    ctx.tasks.clone().spawn(async move {
         loop {
             let incoming = tokio::select! {
-                () = cancel.cancelled() => {
-                    accept_endpoint.close(0u32.into(), b"shutdown");
+                () = ctx.drain.cancelled() => {
+                    accept_endpoint.set_server_config(None);
                     return;
                 }
                 inc = accept_endpoint.accept() => match inc {
@@ -37,12 +50,25 @@ pub async fn bind_and_serve_http3(
                 },
             };
 
+            let Some(slot) = ctx.try_slot() else {
+                incoming.refuse();
+                continue;
+            };
             let engine = Arc::clone(&engine);
-            tokio::spawn(async move {
-                let quic_conn = match incoming.await {
-                    Ok(c) => c,
-                    Err(err) => {
+            let ctx_conn = ctx.clone();
+            ctx.tasks.spawn(async move {
+                let handshake = tokio::select! {
+                    res = timeout(ctx_conn.tls_handshake_timeout, incoming.into_future()) => res,
+                    () = ctx_conn.drain.cancelled() => return,
+                };
+                let quic_conn = match handshake {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(err)) => {
                         debug!(error = %err, "QUIC handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!("QUIC handshake timed out");
                         return;
                     }
                 };
@@ -53,33 +79,71 @@ pub async fn bind_and_serve_http3(
                     .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
                     .and_then(|certs| extract_client_identity(&certs));
 
-                let mut h3_conn =
-                    match h3::server::Connection::new(h3_quinn::Connection::new(quic_conn)).await {
-                        Ok(c) => c,
-                        Err(err) => {
-                            debug!(peer = %peer_addr, error = %err, "HTTP/3 connection setup failed");
-                            return;
-                        }
-                    };
+                let idle_limit = ctx_conn.header_read_timeout;
+                let (quic, last_accepted) = quic::Connection::new(quic_conn.clone());
+                let setup = timeout(idle_limit, h3::server::Connection::new(quic)).await;
+                let mut h3_conn = match setup {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(err)) => {
+                        debug!(peer = %peer_addr, error = %err, "HTTP/3 connection setup failed");
+                        return;
+                    }
+                    Err(_) => {
+                        debug!(peer = %peer_addr, "HTTP/3 connection setup timed out");
+                        return;
+                    }
+                };
 
-                let metrics_conn = Arc::clone(&engine.metrics);
-                metrics_conn.active_connections.fetch_add(1, Ordering::Relaxed);
+                let conn =
+                    ClientConnection::new(ctx_conn.clone(), slot, Arc::clone(&engine.metrics));
 
+                let must_end = async {
+                    tokio::select! {
+                        () = ctx_conn.drain.cancelled() => {}
+                        () = idle_for(idle_limit, &quic_conn, &conn.activity) => {}
+                    }
+                };
+                tokio::pin!(must_end);
+
+                let streams = TaskTracker::new();
                 loop {
-                    match h3_conn.accept().await {
+                    let accepted = tokio::select! {
+                        res = h3_conn.accept() => res,
+                        () = &mut must_end, if !streams.is_closed() => {
+                            // Tell the client to open no more requests, then finish the rest.
+                            // A stalled client may leave no room for the message.
+                            if let Ok(Err(_)) = timeout(CLOSE_LINGER, h3_conn.shutdown(0)).await {
+                                break;
+                            }
+                            streams.close();
+                            continue;
+                        }
+                        () = streams.wait() => {
+                            let _ = timeout(CLOSE_LINGER, quic_conn.closed()).await;
+                            break;
+                        }
+                        () = ctx_conn.abort.cancelled() => break,
+                    };
+                    match accepted {
                         Ok(Some(resolver)) => {
                             let engine = Arc::clone(&engine);
-                            let cert = client_cert.clone();
-                            tokio::spawn(async move {
-                                if let Err(err) = handle_h3_stream(
-                                    engine,
-                                    resolver,
-                                    peer_addr,
-                                    cert,
-                                    max_body_bytes,
-                                )
-                                .await
-                                {
+                            let ctx = RequestContext {
+                                protocol: HttpProtocol::Http3,
+                                tls: true,
+                                client_addr: peer_addr,
+                                client_cert: client_cert.clone(),
+                                connection: conn.clone(),
+                            };
+                            let quic_conn = quic_conn.clone();
+                            let cancelled = last_accepted.take();
+                            streams.spawn(async move {
+                                // The client can leave while the upstream has nothing to say.
+                                let served = tokio::select! {
+                                    res = handle_h3_stream(engine, resolver, ctx) => res,
+                                    err = quic_conn.closed() => Err(err.to_string()),
+                                    () = cancelled => Err("cancelled by the client".to_string()),
+                                };
+                                if let Err(err) = served {
                                     debug!(peer = %peer_addr, error = %err, "HTTP/3 stream error");
                                 }
                             });
@@ -91,8 +155,6 @@ pub async fn bind_and_serve_http3(
                         }
                     }
                 }
-
-                metrics_conn.active_connections.fetch_sub(1, Ordering::Relaxed);
             });
         }
     });
@@ -100,63 +162,155 @@ pub async fn bind_and_serve_http3(
     Ok((local_addr, endpoint))
 }
 
+/// Completes once the connection has waited for its client for `limit`. Response data on
+/// its way to the client counts as activity, but not what answers the client's pings.
+async fn idle_for(limit: Duration, conn: &quinn::Connection, activity: &Activity) {
+    let mut sent = conn.stats().frame_tx.stream;
+    loop {
+        tokio::select! {
+            () = activity.idle_for(limit) => return,
+            () = tokio::time::sleep(limit / 10) => {
+                let now = conn.stats().frame_tx.stream;
+                if now != sent {
+                    sent = now;
+                    activity.touch();
+                }
+            }
+        }
+    }
+}
+
 async fn handle_h3_stream(
     engine: Arc<ProxyEngine>,
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
-    peer_addr: SocketAddr,
-    client_cert: Option<ClientCertIdentity>,
-    max_body_bytes: usize,
+    resolver: h3::server::RequestResolver<quic::Connection, Bytes>,
+    ctx: RequestContext,
 ) -> Result<(), String> {
-    let (req_head, mut stream) = resolver
-        .resolve_request()
+    // Also the time a client may take to accept more response data.
+    let stall_limit = ctx.connection.server.header_read_timeout;
+    let (req_head, stream) = timeout(stall_limit, resolver.resolve_request())
         .await
+        .map_err(|_| "request header timed out".to_string())?
         .map_err(|e| format!("resolve_request: {e}"))?;
+    let active = ctx.connection.begin_request();
+    let (mut send, recv) = stream.split();
 
-    let mut body_buf = BytesMut::new();
-    while let Some(mut chunk) = stream
-        .recv_data()
-        .await
-        .map_err(|e| format!("recv_data: {e}"))?
-    {
-        if body_buf.len() + chunk.remaining() > max_body_bytes {
-            let too_large = Response::builder()
-                .status(StatusCode::PAYLOAD_TOO_LARGE)
-                .body(())
-                .map_err(|e| e.to_string())?;
-            let _ = stream.send_response(too_large).await;
-            let _ = stream.send_data(Bytes::from_static(b"request body too large")).await;
-            let _ = stream.finish().await;
-            return Ok(());
+    let body = H3RequestBody::new(recv, req_head.headers());
+    let resp = engine
+        .handle_request(req_head.map(|()| body.boxed_unsync()), ctx)
+        .await;
+    drop(active);
+    let (resp_parts, mut resp_body) = resp.into_parts();
+
+    let sent = async {
+        within(
+            stall_limit,
+            send.send_response(Response::from_parts(resp_parts, ())),
+        )
+        .await?;
+        while let Some(frame) = resp_body.frame().await {
+            let frame = frame.map_err(|e| e.to_string())?;
+            match frame.into_data() {
+                Ok(data) if data.is_empty() => {}
+                Ok(data) => within(stall_limit, send.send_data(data)).await?,
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        within(stall_limit, send.send_trailers(trailers)).await?;
+                    }
+                }
+            }
         }
-        body_buf.extend_from_slice(chunk.chunk());
-        chunk.advance(chunk.remaining());
+        within(stall_limit, send.finish()).await
+    }
+    .await;
+    if sent.is_err() {
+        // Without a reset, the client would take what it got for the complete response.
+        send.stop_stream(Code::H3_INTERNAL_ERROR);
+    }
+    sent
+}
+
+async fn within(
+    limit: Duration,
+    step: impl Future<Output = Result<(), StreamError>>,
+) -> Result<(), String> {
+    match timeout(limit, step).await {
+        Ok(res) => res.map_err(|e| e.to_string()),
+        Err(_) => Err("client does not accept the response".to_string()),
+    }
+}
+
+/// The request body of an HTTP/3 stream.
+struct H3RequestBody {
+    recv: RequestStream<quic::RecvStream, Bytes>,
+    /// Bytes still to come according to `content-length`.
+    announced: Option<u64>,
+    data_done: bool,
+    done: bool,
+}
+
+impl H3RequestBody {
+    fn new(recv: RequestStream<quic::RecvStream, Bytes>, headers: &HeaderMap) -> Self {
+        let announced = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        Self {
+            recv,
+            announced,
+            data_done: false,
+            done: false,
+        }
+    }
+}
+
+impl Body for H3RequestBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        let failed = |err: StreamError| BodyError::Http3(err.to_string());
+        let mismatch = || BodyError::Http3("body does not match content-length".to_string());
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if !self.data_done {
+            if let Some(mut chunk) = ready!(self.recv.poll_recv_data(cx)).map_err(failed)? {
+                let data = chunk.copy_to_bytes(chunk.remaining());
+                if let Some(left) = self.announced {
+                    let Some(left) = left.checked_sub(data.len() as u64) else {
+                        return Poll::Ready(Some(Err(mismatch())));
+                    };
+                    self.announced = Some(left);
+                }
+                return Poll::Ready(Some(Ok(Frame::data(data))));
+            }
+            self.data_done = true;
+            if self.announced.is_some_and(|left| left > 0) {
+                return Poll::Ready(Some(Err(mismatch())));
+            }
+        }
+        let trailers = ready!(self.recv.poll_recv_trailers(cx)).map_err(failed)?;
+        self.done = true;
+        Poll::Ready(trailers.map(|t| Ok(Frame::trailers(t))))
     }
 
-    let (parts, ()) = req_head.into_parts();
-    let req = Request::from_parts(parts, body_buf.freeze());
-    let ctx = RequestContext {
-        protocol: HttpProtocol::Http3,
-        client_addr: peer_addr,
-        client_cert,
-    };
-
-    let resp = engine.handle_request(req, ctx).await;
-    let (resp_parts, resp_body) = resp.into_parts();
-    let resp_head = Response::from_parts(resp_parts, ());
-
-    stream
-        .send_response(resp_head)
-        .await
-        .map_err(|e| format!("send_response: {e}"))?;
-    if !resp_body.is_empty()
-        && let Err(e) = stream.send_data(resp_body).await
-    {
-        warn!(error = %e, "HTTP/3 send_data failed");
-        return Err(format!("send_data: {e}"));
+    fn is_end_stream(&self) -> bool {
+        self.done
     }
-    stream
-        .finish()
-        .await
-        .map_err(|e| format!("finish: {e}"))?;
-    Ok(())
+
+    fn size_hint(&self) -> SizeHint {
+        self.announced
+            .map_or_else(SizeHint::default, SizeHint::with_exact)
+    }
+}
+
+impl Drop for H3RequestBody {
+    fn drop(&mut self) {
+        if !self.done {
+            self.recv.stop_sending(Code::H3_NO_ERROR);
+        }
+    }
 }

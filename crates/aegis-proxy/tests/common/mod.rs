@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 pub struct TestCerts {
     pub _dir: TempDir,
@@ -56,15 +56,31 @@ fn generate_ca(dir: &Path, name: &str, cn: &str) -> (PathBuf, PathBuf) {
     let key = dir.join(format!("{name}.key"));
     let cert = dir.join(format!("{name}.pem"));
     let ext = dir.join(format!("{name}.ext"));
-    std::fs::write(&ext, "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n").unwrap();
+    std::fs::write(
+        &ext,
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+    )
+    .unwrap();
     run_openssl(&[
-        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-nodes", "-days", "30",
-        "-subj", &format!("/CN={cn}"),
-        "-keyout", key.to_str().unwrap(),
-        "-out", cert.to_str().unwrap(),
-        "-addext", "basicConstraints=critical,CA:TRUE",
-        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-days",
+        "30",
+        "-subj",
+        &format!("/CN={cn}"),
+        "-keyout",
+        key.to_str().unwrap(),
+        "-out",
+        cert.to_str().unwrap(),
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
     ]);
     (cert, key)
 }
@@ -84,11 +100,18 @@ fn generate_leaf(
     let ext = dir.join(format!("{name}.ext"));
 
     run_openssl(&[
-        "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
         "-nodes",
-        "-subj", &format!("/CN={cn}"),
-        "-keyout", key.to_str().unwrap(),
-        "-out", csr.to_str().unwrap(),
+        "-subj",
+        &format!("/CN={cn}"),
+        "-keyout",
+        key.to_str().unwrap(),
+        "-out",
+        csr.to_str().unwrap(),
     ]);
 
     let mut ext_content = format!(
@@ -100,13 +123,21 @@ fn generate_leaf(
     std::fs::write(&ext, ext_content).unwrap();
 
     run_openssl(&[
-        "x509", "-req", "-days", "30",
-        "-in", csr.to_str().unwrap(),
-        "-CA", ca_cert.to_str().unwrap(),
-        "-CAkey", ca_key.to_str().unwrap(),
+        "x509",
+        "-req",
+        "-days",
+        "30",
+        "-in",
+        csr.to_str().unwrap(),
+        "-CA",
+        ca_cert.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
         "-CAcreateserial",
-        "-out", cert.to_str().unwrap(),
-        "-extfile", ext.to_str().unwrap(),
+        "-out",
+        cert.to_str().unwrap(),
+        "-extfile",
+        ext.to_str().unwrap(),
     ]);
 
     (cert, key)
@@ -185,6 +216,8 @@ pub struct MockBackend {
     pub name: String,
     pub delay_ms: Arc<AtomicU64>,
     pub fail_500: Arc<AtomicBool>,
+    /// Requests get no answer while this is write-locked.
+    pub hold: Arc<RwLock<()>>,
     pub hits: Arc<AtomicU64>,
     pub captured: Arc<Mutex<Vec<CapturedRequest>>>,
 }
@@ -195,6 +228,7 @@ impl MockBackend {
             name: name.to_string(),
             delay_ms: Arc::new(AtomicU64::new(0)),
             fail_500: Arc::new(AtomicBool::new(false)),
+            hold: Arc::new(RwLock::new(())),
             hits: Arc::new(AtomicU64::new(0)),
             captured: Arc::new(Mutex::new(Vec::new())),
         }
@@ -249,27 +283,29 @@ impl MockBackend {
                         return;
                     };
                     let io = hyper_util::rt::TokioIo::new(tls_stream);
-                    let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let backend = backend.clone();
-                        async move {
-                            let uri = req.uri().clone();
-                            let headers = req.headers().clone();
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            let payload = serde_json::json!({
-                                "backend": backend.name,
-                                "path": uri.path(),
-                                "echo": String::from_utf8_lossy(&body),
-                                "client_cn": headers.get("x-client-cert-cn").and_then(|v| v.to_str().ok()),
-                            });
-                            Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(payload.to_string())))
-                                    .unwrap(),
-                            )
-                        }
-                    });
+                    let svc = hyper::service::service_fn(
+                        move |req: Request<hyper::body::Incoming>| {
+                            let backend = backend.clone();
+                            async move {
+                                let uri = req.uri().clone();
+                                let headers = req.headers().clone();
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let payload = serde_json::json!({
+                                    "backend": backend.name,
+                                    "path": uri.path(),
+                                    "echo": String::from_utf8_lossy(&body),
+                                    "client_cn": headers.get("x-client-cert-cn").and_then(|v| v.to_str().ok()),
+                                });
+                                Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(payload.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
                     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                         .serve_connection(io, svc)
                         .await;
@@ -293,6 +329,7 @@ async fn mock_handler(
     if delay > 0 {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
+    drop(state.hold.read().await);
     let body_str = String::from_utf8_lossy(&body).to_string();
     let hdrs: Vec<(String, String)> = headers
         .iter()
@@ -327,7 +364,8 @@ async fn mock_handler(
     )
 }
 
-pub fn make_http_client() -> Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> {
+pub fn make_http_client() -> Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>
+{
     Client::builder(TokioExecutor::new()).build_http()
 }
 
@@ -359,7 +397,10 @@ pub fn make_tls_client_config(
 pub fn make_https_h2_client(
     ca_cert: &Path,
     client_identity: Option<(&Path, &Path)>,
-) -> Client<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, Full<Bytes>> {
+) -> Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    Full<Bytes>,
+> {
     let tls_cfg = make_tls_client_config(ca_cert, client_identity, vec![]);
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(tls_cfg)
@@ -382,8 +423,8 @@ pub async fn h3_request(
 ) -> Result<(StatusCode, HeaderMap, Bytes), String> {
     let tls_cfg = make_tls_client_config(ca_cert, client_identity, vec![b"h3".to_vec()]);
     let quic_crypto = QuicClientConfig::try_from(tls_cfg).map_err(|e| e.to_string())?;
-    let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
-        .map_err(|e| e.to_string())?;
+    let mut client_endpoint =
+        quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).map_err(|e| e.to_string())?;
     client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_crypto)));
 
     let server_addr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -407,7 +448,10 @@ pub async fn h3_request(
     }
     let req = builder.body(()).unwrap();
 
-    let mut stream = send_request.send_request(req).await.map_err(|e| e.to_string())?;
+    let mut stream = send_request
+        .send_request(req)
+        .await
+        .map_err(|e| e.to_string())?;
     if !body.is_empty() {
         stream.send_data(body).await.map_err(|e| e.to_string())?;
     }
@@ -428,6 +472,16 @@ pub async fn h3_request(
     driver_task.abort();
 
     Ok((status, resp_headers, Bytes::from(resp_body)))
+}
+
+pub async fn wait_until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    for _ in 0..100 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting until {what}");
 }
 
 pub async fn get_json(url: &str) -> serde_json::Value {

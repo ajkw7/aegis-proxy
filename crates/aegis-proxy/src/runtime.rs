@@ -1,29 +1,36 @@
-use crate::admin::bind_and_serve_admin;
+use crate::admin::serve_admin;
+use crate::connection::ServerContext;
 use crate::error::ProxyError;
 use crate::pipeline::{ProxyEngine, RuntimeState};
 use crate::router::Router;
 use crate::server_h3::bind_and_serve_http3;
-use crate::server_http::{bind_and_serve_https, bind_and_serve_http};
-use crate::tls::{DynamicTlsManager, install_crypto_provider};
-use crate::upstream::ClusterRuntime;
+use crate::server_http::{bind_and_serve_http, bind_and_serve_https};
+use crate::tls::{
+    DynamicTlsManager, PreparedTls, build_upstream_client_config, install_crypto_provider,
+};
+use crate::upstream::{ClusterRuntime, tls_files};
 use aegis_config::{
-    ConfigWatcher, ProxyConfig, RateLimitBackendConfig, ReloadTrigger, load_config_from_path,
+    ConfigError, ConfigWatcher, ProxyConfig, RateLimitBackendConfig, ReloadTrigger,
+    load_config_from_path, redacted_url,
 };
 use aegis_traffic::{
     LocalGcraLimiter, MetricsRegistry, PeerSyncLimiter, RateLimiter, RedisRateLimiter,
 };
+use aegis_wasm::WasmFilterRegistry;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::{Request, header};
 use http_body_util::{BodyExt, Full};
+use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -43,9 +50,12 @@ pub struct ProxyRuntime {
     tls_manager: Option<Arc<DynamicTlsManager>>,
     quic_endpoint: parking_lot::Mutex<Option<quinn::Endpoint>>,
     reload_lock: Mutex<()>,
+    /// Cancelled when draining starts.
     pub shutdown: CancellationToken,
+    /// Cancelled when draining is over and all listeners are closed.
+    stopped: CancellationToken,
     pub bound_addrs: BoundAddrs,
-    _watcher: parking_lot::Mutex<Option<ConfigWatcher>>,
+    watcher: parking_lot::Mutex<Option<ConfigWatcher>>,
 }
 
 impl ProxyRuntime {
@@ -65,42 +75,43 @@ impl ProxyRuntime {
         };
 
         let rate_limiter = build_rate_limiter(&config)?;
+        let base_dir = config_path.as_deref().and_then(Path::parent);
         let initial_state = build_runtime_state(
             1,
             config.clone(),
             None,
             rate_limiter,
-            tls_manager.as_ref().is_none_or(|m| m.forward_client_cert_headers()),
+            base_dir,
+            tls_manager
+                .as_ref()
+                .is_none_or(|m| m.forward_client_cert_headers()),
             config.listeners.alt_svc_port,
         )?;
         let state = Arc::new(ArcSwap::from_pointee(initial_state));
         let engine = Arc::new(ProxyEngine::new(Arc::clone(&state), Arc::clone(&metrics)));
 
-        let max_body_bytes = config.listeners.max_body_bytes;
+        let ctx = ServerContext::new(
+            config.listeners.max_body_bytes,
+            &config.listeners.limits,
+            shutdown.clone(),
+        );
         let mut bound_addrs = BoundAddrs::default();
 
         if let Some(http_addr) = &config.listeners.http_addr {
-            let addr = bind_and_serve_http(
-                http_addr,
-                Arc::clone(&engine),
-                max_body_bytes,
-                shutdown.clone(),
-            )
-            .await?;
+            let addr = bind_and_serve_http(http_addr, Arc::clone(&engine), ctx.clone()).await?;
             info!(%addr, "HTTP/1.1 + h2c listener started");
             bound_addrs.http = Some(addr);
         }
 
         if let Some(https_addr) = &config.listeners.https_addr {
-            let tm = tls_manager.as_ref().ok_or_else(|| {
-                ProxyError::Tls("TLS config missing for https_addr".to_string())
-            })?;
+            let tm = tls_manager
+                .as_ref()
+                .ok_or_else(|| ProxyError::Tls("TLS config missing for https_addr".to_string()))?;
             let addr = bind_and_serve_https(
                 https_addr,
-                tm.build_tcp_server_config()?,
+                tm.tcp_server_config(),
                 Arc::clone(&engine),
-                max_body_bytes,
-                shutdown.clone(),
+                ctx.clone(),
             )
             .await?;
             info!(%addr, "HTTPS (HTTP/1.1 + HTTP/2) listener started");
@@ -109,18 +120,13 @@ impl ProxyRuntime {
 
         let mut quic_ep = None;
         if let Some(http3_addr) = &config.listeners.http3_addr {
-            let tm = tls_manager.as_ref().ok_or_else(|| {
-                ProxyError::Tls("TLS config missing for http3_addr".to_string())
-            })?;
+            let tm = tls_manager
+                .as_ref()
+                .ok_or_else(|| ProxyError::Tls("TLS config missing for http3_addr".to_string()))?;
             let quic_cfg = tm.build_quic_server_config()?;
-            let (addr, ep) = bind_and_serve_http3(
-                http3_addr,
-                quic_cfg,
-                Arc::clone(&engine),
-                max_body_bytes,
-                shutdown.clone(),
-            )
-            .await?;
+            let (addr, ep) =
+                bind_and_serve_http3(http3_addr, quic_cfg, Arc::clone(&engine), ctx.clone())
+                    .await?;
             info!(%addr, "HTTP/3 (QUIC) listener started");
             bound_addrs.http3 = Some(addr);
             quic_ep = Some(ep);
@@ -130,20 +136,19 @@ impl ProxyRuntime {
         if config.listeners.alt_svc_port.is_none()
             && let Some(h3_addr) = bound_addrs.http3
         {
-            let cur = state.load_full();
-            let mut next_cfg = cur.config.clone();
-            next_cfg.listeners.alt_svc_port = Some(h3_addr.port());
-            let updated = RuntimeState {
-                generation: cur.generation,
-                config: next_cfg,
-                router: Router::compile(&cur.config.routes, Some(&cur.router))?,
-                clusters: cur.clusters.clone(),
-                rate_limiter: Arc::clone(&cur.rate_limiter),
-                forward_client_cert_headers: cur.forward_client_cert_headers,
-                alt_svc_port: Some(h3_addr.port()),
-                health_cancel: cur.health_cancel.clone(),
-            };
+            let mut updated = RuntimeState::clone(&state.load());
+            updated.config.listeners.alt_svc_port = Some(h3_addr.port());
+            updated.alt_svc_port = Some(h3_addr.port());
             state.store(Arc::new(updated));
+        }
+
+        let mut admin_listener = None;
+        if let Some(admin_addr) = &config.listeners.admin_addr {
+            let listener = TcpListener::bind(admin_addr).await?;
+            let addr = listener.local_addr()?;
+            require_admin_tokens(&config, Some(addr))?;
+            bound_addrs.admin = Some(addr);
+            admin_listener = Some(listener);
         }
 
         let runtime = Arc::new(Self {
@@ -154,17 +159,17 @@ impl ProxyRuntime {
             quic_endpoint: parking_lot::Mutex::new(quic_ep),
             reload_lock: Mutex::new(()),
             shutdown: shutdown.clone(),
-            bound_addrs: bound_addrs.clone(),
-            _watcher: parking_lot::Mutex::new(None),
+            stopped: CancellationToken::new(),
+            bound_addrs,
+            watcher: parking_lot::Mutex::new(None),
         });
 
-        let mut rt_admin_addr = None;
-        if let Some(admin_addr) = &config.listeners.admin_addr {
-            let addr = bind_and_serve_admin(admin_addr, Arc::clone(&runtime), shutdown.clone())
-                .await?;
-            info!(%addr, "Admin API listener started");
-            rt_admin_addr = Some(addr);
+        if let Some(listener) = admin_listener {
+            // Stays up while draining so that /readyz can report it.
+            serve_admin(listener, Arc::clone(&runtime), runtime.stopped.clone());
+            info!(addr = ?runtime.bound_addrs.admin, "Admin API listener started");
         }
+        tokio::spawn(drain_on_shutdown(Arc::clone(&runtime), ctx));
 
         // Spawn active health checkers for initial clusters.
         {
@@ -175,21 +180,22 @@ impl ProxyRuntime {
         }
 
         // Spawn peer rate-limit sync background loop when PeerSync backend is active.
-        spawn_peer_sync_loop(Arc::clone(&runtime), shutdown.clone());
+        spawn_peer_sync_loop(Arc::clone(&runtime), shutdown.clone())?;
 
         // Start file watcher for zero-downtime config and TLS hot-reload.
         if let Some(cfg_path) = config_path {
-            let mut tls_paths = Vec::new();
-            if let Some(t) = &config.tls {
-                tls_paths.push(t.cert_path.clone());
-                tls_paths.push(t.key_path.clone());
-                if let Some(ca) = &t.client_ca_path {
-                    tls_paths.push(ca.clone());
-                }
-            }
-            match ConfigWatcher::start(&cfg_path, &tls_paths, Duration::from_millis(120)) {
+            // The admin API may have reloaded the config already.
+            let _guard = runtime.reload_lock.lock().await;
+            let (tls_paths, wasm_paths) =
+                referenced_files(&[&runtime.state.load().config], cfg_path.parent());
+            match ConfigWatcher::start(
+                &cfg_path,
+                &tls_paths,
+                &wasm_paths,
+                Duration::from_millis(120),
+            ) {
                 Ok((watcher, mut rx)) => {
-                    *runtime._watcher.lock() = Some(watcher);
+                    *runtime.watcher.lock() = Some(watcher);
                     let rt_watch = Arc::clone(&runtime);
                     let cancel_watch = shutdown.clone();
                     tokio::spawn(async move {
@@ -197,10 +203,10 @@ impl ProxyRuntime {
                             tokio::select! {
                                 () = cancel_watch.cancelled() => return,
                                 trig = rx.recv() => match trig {
-                                    Some(ReloadTrigger::ConfigFileChanged) => {
+                                    Some(ReloadTrigger::ConfigFileChanged | ReloadTrigger::WasmFileChanged) => {
                                         if let Err(err) = rt_watch.reload_from_disk().await {
                                             rt_watch.metrics.config_reload_errors_total.fetch_add(1, Ordering::Relaxed);
-                                            warn!(error = %err, "auto-reload of config failed; keeping active config");
+                                            warn!(error = %err, "auto-reload of config/WASM failed; keeping active state");
                                         }
                                     }
                                     Some(ReloadTrigger::TlsFileChanged) => {
@@ -221,26 +227,11 @@ impl ProxyRuntime {
             }
         }
 
-        // Return a runtime with final bound admin address if assigned.
-        if rt_admin_addr != runtime.bound_addrs.admin {
-            let final_rt = Arc::new(Self {
-                config_path: runtime.config_path.clone(),
-                state: Arc::clone(&runtime.state),
-                metrics: Arc::clone(&runtime.metrics),
-                tls_manager: runtime.tls_manager.clone(),
-                quic_endpoint: parking_lot::Mutex::new(runtime.quic_endpoint.lock().clone()),
-                reload_lock: Mutex::new(()),
-                shutdown: runtime.shutdown.clone(),
-                bound_addrs: BoundAddrs {
-                    admin: rt_admin_addr,
-                    ..runtime.bound_addrs.clone()
-                },
-                _watcher: parking_lot::Mutex::new(runtime._watcher.lock().take()),
-            });
-            return Ok(final_rt);
-        }
-
         Ok(runtime)
+    }
+
+    pub(crate) fn admin_on_loopback(&self) -> bool {
+        self.bound_addrs.admin.is_some_and(|a| a.ip().is_loopback())
     }
 
     pub async fn reload_from_disk(&self) -> Result<u64, ProxyError> {
@@ -254,70 +245,133 @@ impl ProxyRuntime {
     pub async fn reload_tls_only(&self) -> Result<(), ProxyError> {
         let _guard = self.reload_lock.lock().await;
         let cur = self.state.load_full();
+        let mut prepared_tls = None;
         if let (Some(tm), Some(tls_cfg)) = (&self.tls_manager, &cur.config.tls) {
-            let new_quic = tm.reload(tls_cfg)?;
-            if let Some(ep) = self.quic_endpoint.lock().as_ref() {
-                ep.set_server_config(Some(new_quic));
-            }
-            self.metrics
-                .config_reload_total
-                .fetch_add(1, Ordering::Relaxed);
-            info!("TLS/mTLS credentials hot-reloaded without downtime");
+            prepared_tls = Some((tm, tm.prepare(tls_cfg)?));
         }
+        let mut clusters = cur.clusters.clone();
+        let mut renewed = false;
+        for cluster in clusters.values_mut() {
+            if let Some(new) = cluster.with_renewed_tls()? {
+                *cluster = Arc::new(new);
+                renewed = true;
+            }
+        }
+        if prepared_tls.is_none() && !renewed {
+            return Ok(());
+        }
+
+        if let Some((tm, prepared)) = prepared_tls {
+            self.commit_tls(tm, prepared);
+        }
+        if renewed {
+            self.activate(RuntimeState {
+                clusters,
+                health_cancel: CancellationToken::new(),
+                ..RuntimeState::clone(&cur)
+            });
+        }
+        self.metrics
+            .config_reload_total
+            .fetch_add(1, Ordering::Relaxed);
+        info!("TLS/mTLS credentials hot-reloaded without downtime");
         Ok(())
     }
 
-    pub async fn reload_config(&self, mut new_config: ProxyConfig) -> Result<u64, ProxyError> {
+    fn commit_tls(&self, tm: &DynamicTlsManager, prepared: PreparedTls) {
+        if let Some(new_quic) = tm.commit(prepared)
+            && let Some(ep) = self.quic_endpoint.lock().as_ref()
+        {
+            ep.set_server_config(Some(new_quic));
+        }
+    }
+
+    /// Replaces the state, and the health checkers along with it.
+    fn activate(&self, new: RuntimeState) {
+        for cluster in new.clusters.values() {
+            cluster.spawn_health_checker(new.health_cancel.clone());
+        }
+        self.state.swap(Arc::new(new)).health_cancel.cancel();
+    }
+
+    /// Watches the files that these configs refer to, and no others.
+    fn watch_files_of(&self, configs: &[&ProxyConfig]) {
+        if let Some(watcher) = self.watcher.lock().as_ref() {
+            let base_dir = self.config_path.as_deref().and_then(Path::parent);
+            let (tls_paths, wasm_paths) = referenced_files(configs, base_dir);
+            watcher.watch_files(&tls_paths, &wasm_paths);
+        }
+    }
+
+    pub async fn reload_config(&self, new_config: ProxyConfig) -> Result<u64, ProxyError> {
         let _guard = self.reload_lock.lock().await;
         new_config.validate()?;
+        // Before the new files are read, so that no later change to them is missed.
+        self.watch_files_of(&[&self.state.load().config, &new_config]);
+        let res = self.apply_config(new_config);
+        self.watch_files_of(&[&self.state.load().config]);
+        res
+    }
+
+    /// Everything that can fail runs before the first change to live state.
+    fn apply_config(&self, mut new_config: ProxyConfig) -> Result<u64, ProxyError> {
+        // The admin listener keeps its original address, whatever the new config says.
+        require_admin_tokens(&new_config, self.bound_addrs.admin)?;
 
         let old = self.state.load_full();
-        if new_config.listeners.alt_svc_port.is_none() {
-            new_config.listeners.alt_svc_port = old.alt_svc_port;
+        // Without a setting of its own it is the port that is really in use.
+        let alt_svc_port = new_config
+            .listeners
+            .alt_svc_port
+            .or(self.bound_addrs.http3.map(|addr| addr.port()));
+        new_config.listeners.alt_svc_port = alt_svc_port;
+
+        let mut forward_cert_headers = old.forward_client_cert_headers;
+        let mut prepared_tls = None;
+        if let (Some(tm), Some(tls_cfg)) = (&self.tls_manager, &new_config.tls) {
+            prepared_tls = Some((tm, tm.prepare(tls_cfg)?));
+            forward_cert_headers = tls_cfg.forward_client_cert_headers;
         }
 
-        // Validate and hot-swap TLS/mTLS credentials before swapping routing state.
-        let forward_cert_headers = if let (Some(tm), Some(tls_cfg)) = (&self.tls_manager, &new_config.tls) {
-            let new_quic = tm.reload(tls_cfg)?;
-            if let Some(ep) = self.quic_endpoint.lock().as_ref() {
-                ep.set_server_config(Some(new_quic));
-            }
-            tls_cfg.forward_client_cert_headers
-        } else {
-            old.forward_client_cert_headers
-        };
-
-        // Preserve existing PeerSyncLimiter when staying on PeerSync so live window counters
-        // are not reset during a route/cluster reload.
+        // Preserve the existing in-memory limiter when the backend stays the same so live
+        // counters are not reset during a route/cluster reload. Peer counts belong to
+        // numbered windows, whose numbers mean nothing under another window length.
         let rate_limiter = match (
             &old.config.rate_limit,
             &new_config.rate_limit,
             old.rate_limiter.as_peer_sync(),
         ) {
-            (Some(_), Some(new_rl), Some(_))
-                if matches!(new_rl.backend, RateLimitBackendConfig::PeerSync { .. }) =>
+            (Some(_), Some(new_rl), Some(peer_sync))
+                if matches!(new_rl.backend, RateLimitBackendConfig::PeerSync { window_ms, .. }
+                    if peer_sync.has_window(window_ms)) =>
             {
+                Arc::clone(&old.rate_limiter)
+            }
+            _ if uses_local_limiter(&old.config) && uses_local_limiter(&new_config) => {
                 Arc::clone(&old.rate_limiter)
             }
             _ => build_rate_limiter(&new_config)?,
         };
 
         let next_gen = old.generation + 1;
+        let base_dir = self.config_path.as_deref().and_then(Path::parent);
         let new_state = build_runtime_state(
             next_gen,
             new_config,
             Some(&old),
             rate_limiter,
+            base_dir,
             forward_cert_headers,
-            old.alt_svc_port,
+            alt_svc_port,
         )?;
 
-        for cluster in new_state.clusters.values() {
-            cluster.spawn_health_checker(new_state.health_cancel.clone());
+        if let Some((tm, prepared)) = prepared_tls {
+            self.commit_tls(tm, prepared);
         }
-
-        self.state.store(Arc::new(new_state));
-        old.health_cancel.cancel();
+        if let Some(peer_sync) = new_state.rate_limiter.as_peer_sync() {
+            peer_sync.set_node_id(&new_state.config.node_id);
+        }
+        self.activate(new_state);
 
         self.metrics
             .config_generation
@@ -325,16 +379,60 @@ impl ProxyRuntime {
         self.metrics
             .config_reload_total
             .fetch_add(1, Ordering::Relaxed);
-        info!(generation = next_gen, "zero-downtime config reload completed");
+        info!(
+            generation = next_gen,
+            "zero-downtime config reload completed"
+        );
         Ok(next_gen)
     }
 
+    /// Stops accepting connections and starts draining the open ones, for at most
+    /// `listeners.drain_timeout_ms`. Returns at once; see [`Self::wait_stopped`].
     pub fn trigger_shutdown(&self) {
         self.shutdown.cancel();
-        if let Some(ep) = self.quic_endpoint.lock().as_ref() {
-            ep.close(0u32.into(), b"shutdown");
-        }
     }
+
+    /// Waits until a shutdown has drained or timed out.
+    pub async fn wait_stopped(&self) {
+        self.stopped.cancelled().await;
+    }
+}
+
+async fn drain_on_shutdown(runtime: Arc<ProxyRuntime>, ctx: ServerContext) {
+    ctx.drain.cancelled().await;
+    let limit = Duration::from_millis(runtime.state.load().config.listeners.drain_timeout_ms);
+    ctx.tasks.close();
+    if tokio::time::timeout(limit, ctx.tasks.wait()).await.is_err() {
+        warn!("drain timeout reached; closing the remaining connections");
+        ctx.abort.cancel();
+    }
+    let endpoint = runtime.quic_endpoint.lock().clone();
+    if let Some(ep) = endpoint {
+        ep.close(0u32.into(), b"shutdown");
+        // Give the close frames a moment to leave.
+        let _ = tokio::time::timeout(Duration::from_millis(250), ep.wait_idle()).await;
+    }
+    runtime.stopped.cancel();
+}
+
+fn require_admin_tokens(
+    config: &ProxyConfig,
+    bound_admin: Option<SocketAddr>,
+) -> Result<(), ProxyError> {
+    match bound_admin {
+        Some(addr) if !addr.ip().is_loopback() => match config.missing_admin_tokens() {
+            Some(problem) => Err(ConfigError::Validation(vec![problem.to_string()]).into()),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+fn uses_local_limiter(config: &ProxyConfig) -> bool {
+    config
+        .rate_limit
+        .as_ref()
+        .is_none_or(|rl| matches!(rl.backend, RateLimitBackendConfig::Local {}))
 }
 
 fn build_rate_limiter(config: &ProxyConfig) -> Result<Arc<dyn RateLimiter>, ProxyError> {
@@ -342,10 +440,11 @@ fn build_rate_limiter(config: &ProxyConfig) -> Result<Arc<dyn RateLimiter>, Prox
         return Ok(Arc::new(LocalGcraLimiter::new()));
     };
     match &rl_cfg.backend {
-        RateLimitBackendConfig::Local => Ok(Arc::new(LocalGcraLimiter::new())),
-        RateLimitBackendConfig::PeerSync { window_ms, .. } => {
-            Ok(Arc::new(PeerSyncLimiter::new(config.node_id.clone(), *window_ms)))
-        }
+        RateLimitBackendConfig::Local {} => Ok(Arc::new(LocalGcraLimiter::new())),
+        RateLimitBackendConfig::PeerSync { window_ms, .. } => Ok(Arc::new(PeerSyncLimiter::new(
+            config.node_id.clone(),
+            *window_ms,
+        ))),
         RateLimitBackendConfig::Redis {
             url,
             key_prefix,
@@ -358,11 +457,46 @@ fn build_rate_limiter(config: &ProxyConfig) -> Result<Arc<dyn RateLimiter>, Prox
     }
 }
 
+/// The TLS and WASM files that the configs refer to.
+fn referenced_files(
+    configs: &[&ProxyConfig],
+    base_dir: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut tls_paths, mut wasm_paths) = (Vec::new(), Vec::new());
+    for config in configs {
+        if let Some(t) = &config.tls {
+            tls_paths.push(t.cert_path.clone());
+            tls_paths.push(t.key_path.clone());
+            tls_paths.extend(t.client_ca_path.clone());
+        }
+        tls_paths.extend(config.clusters.iter().flat_map(tls_files).cloned());
+        wasm_paths.extend(resolve_wasm_paths(config, base_dir));
+    }
+    (tls_paths, wasm_paths)
+}
+
+fn resolve_wasm_paths(config: &ProxyConfig, base_dir: Option<&Path>) -> Vec<PathBuf> {
+    config
+        .wasm_filters
+        .iter()
+        .map(|f| {
+            if f.path.is_relative()
+                && let Some(dir) = base_dir
+            {
+                dir.join(&f.path)
+            } else {
+                f.path.clone()
+            }
+        })
+        .collect()
+}
+
 fn build_runtime_state(
     generation: u64,
     config: ProxyConfig,
     prev: Option<&RuntimeState>,
     rate_limiter: Arc<dyn RateLimiter>,
+    base_dir: Option<&Path>,
     forward_client_cert_headers: bool,
     alt_svc_port: Option<u16>,
 ) -> Result<RuntimeState, ProxyError> {
@@ -373,23 +507,69 @@ fn build_runtime_state(
         clusters.insert(cluster_cfg.name.clone(), Arc::new(runtime));
     }
     let router = Router::compile(&config.routes, prev.map(|p| &p.router))?;
+    let wasm_registry = Arc::new(WasmFilterRegistry::compile(&config.wasm_filters, base_dir)?);
+    let trusted_proxies = config
+        .listeners
+        .trusted_proxies
+        .iter()
+        .map(|range| range.parse())
+        .collect::<Result<_, String>>()
+        .map_err(ProxyError::Runtime)?;
     Ok(RuntimeState {
         generation,
         config,
         router,
         clusters,
         rate_limiter,
+        wasm_registry,
+        trusted_proxies,
         forward_client_cert_headers,
         alt_svc_port,
         health_cancel: CancellationToken::new(),
     })
 }
 
-fn spawn_peer_sync_loop(runtime: Arc<ProxyRuntime>, cancel: CancellationToken) {
-    tokio::spawn(async move {
-        let client: Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> =
-            Client::builder(TokioExecutor::new()).build_http();
+/// How often the log mentions that a peer cannot be reached.
+const PEER_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Whether counts reach a peer, as far as the log knows.
+#[derive(Default)]
+struct PeerStatus {
+    failing: bool,
+    last_warning: Option<Instant>,
+}
+
+impl PeerStatus {
+    /// Whether to log this failure.
+    fn failed(&mut self, now: Instant) -> bool {
+        let due = self
+            .last_warning
+            .is_none_or(|last| now.duration_since(last) >= PEER_WARNING_INTERVAL);
+        if due {
+            self.failing = true;
+            self.last_warning = Some(now);
+        }
+        due
+    }
+
+    /// Whether to log that the peer is back.
+    fn reached(&mut self) -> bool {
+        std::mem::take(&mut self.failing)
+    }
+}
+
+fn spawn_peer_sync_loop(
+    runtime: Arc<ProxyRuntime>,
+    cancel: CancellationToken,
+) -> Result<(), ProxyError> {
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(build_upstream_client_config(None)?)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
+    let statuses: Arc<parking_lot::Mutex<HashMap<String, PeerStatus>>> = Arc::default();
+    tokio::spawn(async move {
         let mut gc_counter: u64 = 0;
         loop {
             let state = runtime.state.load_full();
@@ -443,13 +623,35 @@ fn spawn_peer_sync_loop(runtime: Arc<ProxyRuntime>, cancel: CancellationToken) {
                         req_b = req_b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
                     }
                     if let Ok(req) = req_b.body(Full::new(body.clone())) {
+                        // A TLS handshake takes some more round trips.
+                        let limit = Duration::from_millis(match req.uri().scheme_str() {
+                            Some("https") => 1_000,
+                            _ => 250,
+                        });
                         let client = client.clone();
+                        let statuses = Arc::clone(&statuses);
+                        let peer = peer.clone();
                         tokio::spawn(async move {
-                            if let Ok(Ok(resp)) =
-                                tokio::time::timeout(Duration::from_millis(250), client.request(req))
-                                    .await
-                            {
-                                let _ = resp.into_body().collect().await;
+                            let res = tokio::time::timeout(limit, client.request(req)).await;
+                            let failure = match res {
+                                Ok(Ok(resp)) => {
+                                    let status = resp.status();
+                                    let _ = resp.into_body().collect().await;
+                                    (!status.is_success()).then(|| format!("answered {status}"))
+                                }
+                                Ok(Err(err)) => Some(error_chain(&err)),
+                                Err(_) => Some("timed out".to_string()),
+                            };
+                            let mut statuses = statuses.lock();
+                            let status = statuses.entry(peer.clone()).or_default();
+                            match failure {
+                                Some(err) if status.failed(Instant::now()) => {
+                                    warn!(peer = %redacted_url(&peer), error = %err, "rate limit counts cannot be sent to a peer");
+                                }
+                                None if status.reached() => {
+                                    info!(peer = %redacted_url(&peer), "rate limit counts reach the peer again");
+                                }
+                                _ => {}
                             }
                         });
                     }
@@ -465,4 +667,34 @@ fn spawn_peer_sync_loop(runtime: Arc<ProxyRuntime>, cancel: CancellationToken) {
             }
         }
     });
+    Ok(())
+}
+
+/// An error along with its causes, which it does not mention itself.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let causes = std::iter::successors(Some(err), |err| err.source());
+    let causes: Vec<String> = causes.map(ToString::to_string).collect();
+    causes.join(": ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreachable_peers_are_logged_about_once_a_minute() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut status = PeerStatus::default();
+        assert!(!status.reached());
+        assert!(status.failed(at(0)));
+        assert!(!status.failed(at(59)));
+        assert!(status.failed(at(60)));
+        assert!(status.reached());
+        assert!(!status.reached());
+        // One that comes and goes does not fill the log either.
+        assert!(!status.failed(at(61)));
+        assert!(!status.reached());
+        assert!(status.failed(at(120)));
+    }
 }

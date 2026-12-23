@@ -1,0 +1,14 @@
+# Not part of the aegis-proxy workspace, so its dependencies stay out of that lockfile.
+[workspace]
+
+[package]
+name = "pingora-proxy"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+async-trait = "0.1"
+pingora-core = "0.9"
+pingora-http = "0.9"
+pingora-proxy = "0.9"

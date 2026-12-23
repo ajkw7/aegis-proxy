@@ -1,20 +1,20 @@
 use crate::error::ProxyError;
 use aegis_config::{ClientAuthMode, DownstreamTlsConfig, UpstreamTlsConfig};
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
-    SignatureScheme,
+    ClientConfig, DigitallySignedStruct, DistinguishedName, InconsistentKeys, RootCertStore,
+    ServerConfig, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use x509_parser::prelude::*;
@@ -191,22 +191,54 @@ impl ClientCertVerifier for DynamicClientCertVerifier {
     }
 }
 
+/// What decides whether a client certificate is accepted.
+#[derive(PartialEq, Eq)]
+struct ClientAuthRules {
+    mode: ClientAuthMode,
+    /// Sorted, because their order has no meaning.
+    ca_certs: Vec<CertificateDer<'static>>,
+}
+
 /// Manages lock-free hot-reloadable TLS & mTLS credentials shared by both TCP (H1/H2)
 /// and QUIC (HTTP/3) listeners.
 pub struct DynamicTlsManager {
     cert_resolver: Arc<DynamicCertResolver>,
     client_verifier: Arc<DynamicClientCertVerifier>,
+    client_auth_rules: Mutex<ClientAuthRules>,
+    tcp_config: Arc<ArcSwap<ServerConfig>>,
     forward_client_cert_headers: ArcSwap<bool>,
+}
+
+/// Fully validated credentials that have not been made active yet.
+pub struct PreparedTls {
+    certified_key: CertifiedKey,
+    forward_client_cert_headers: bool,
+    /// Only if the rules differ from the active ones.
+    client_auth: Option<PreparedClientAuth>,
+}
+
+/// New rules for client certificates. A resumed session skips the certificate check, so
+/// they come with new server configs, which do not know the sessions of the old ones.
+struct PreparedClientAuth {
+    rules: ClientAuthRules,
+    verifier_state: ClientVerifierState,
+    tcp_config: Arc<ServerConfig>,
+    quic_config: quinn::ServerConfig,
 }
 
 impl DynamicTlsManager {
     pub fn from_config(cfg: &DownstreamTlsConfig) -> Result<Self, ProxyError> {
         install_crypto_provider();
         let certified_key = load_certified_key(&cfg.cert_path, &cfg.key_path)?;
-        let verifier_state = build_client_verifier_state(cfg)?;
+        let (rules, verifier_state) = build_client_verifier_state(cfg)?;
+        let cert_resolver = Arc::new(DynamicCertResolver::new(certified_key));
+        let client_verifier = Arc::new(DynamicClientCertVerifier::new(verifier_state));
+        let tcp_config = build_tcp_server_config(&client_verifier, &cert_resolver)?;
         Ok(Self {
-            cert_resolver: Arc::new(DynamicCertResolver::new(certified_key)),
-            client_verifier: Arc::new(DynamicClientCertVerifier::new(verifier_state)),
+            cert_resolver,
+            client_verifier,
+            client_auth_rules: Mutex::new(rules),
+            tcp_config: Arc::new(ArcSwap::new(tcp_config)),
             forward_client_cert_headers: ArcSwap::from_pointee(cfg.forward_client_cert_headers),
         })
     }
@@ -215,27 +247,44 @@ impl DynamicTlsManager {
         **self.forward_client_cert_headers.load()
     }
 
-    /// Validates all new cert/key/CA files before atomically swapping active state.
-    pub fn reload(&self, cfg: &DownstreamTlsConfig) -> Result<quinn::ServerConfig, ProxyError> {
+    /// Loads and validates all new cert/key/CA files without touching active state.
+    pub fn prepare(&self, cfg: &DownstreamTlsConfig) -> Result<PreparedTls, ProxyError> {
         let certified_key = load_certified_key(&cfg.cert_path, &cfg.key_path)?;
-        let verifier_state = build_client_verifier_state(cfg)?;
-        self.cert_resolver.update(certified_key);
-        self.client_verifier.update(verifier_state);
-        self.forward_client_cert_headers
-            .store(Arc::new(cfg.forward_client_cert_headers));
-        self.build_quic_server_config()
+        let (rules, verifier_state) = build_client_verifier_state(cfg)?;
+        let client_auth = if rules == *self.client_auth_rules.lock() {
+            None
+        } else {
+            Some(PreparedClientAuth {
+                rules,
+                verifier_state,
+                tcp_config: build_tcp_server_config(&self.client_verifier, &self.cert_resolver)?,
+                quic_config: self.build_quic_server_config()?,
+            })
+        };
+        Ok(PreparedTls {
+            certified_key,
+            forward_client_cert_headers: cfg.forward_client_cert_headers,
+            client_auth,
+        })
     }
 
-    pub fn build_tcp_server_config(&self) -> Result<Arc<ServerConfig>, ProxyError> {
-        let mut cfg = ServerConfig::builder_with_provider(ring_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| ProxyError::Tls(format!("TLS protocol version error: {e}")))?
-            .with_client_cert_verifier(
-                Arc::clone(&self.client_verifier) as Arc<dyn ClientCertVerifier>,
-            )
-            .with_cert_resolver(Arc::clone(&self.cert_resolver) as Arc<dyn ResolvesServerCert>);
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok(Arc::new(cfg))
+    /// Makes prepared credentials active. Cannot fail. Returns the config for the QUIC
+    /// listener if it needs a new one.
+    pub fn commit(&self, prepared: PreparedTls) -> Option<quinn::ServerConfig> {
+        self.cert_resolver.update(prepared.certified_key);
+        self.forward_client_cert_headers
+            .store(Arc::new(prepared.forward_client_cert_headers));
+        let new = prepared.client_auth?;
+        // First, so that no session of the new config was accepted under the old rules.
+        self.client_verifier.update(new.verifier_state);
+        self.tcp_config.store(new.tcp_config);
+        *self.client_auth_rules.lock() = new.rules;
+        Some(new.quic_config)
+    }
+
+    /// The config for the TCP listener, to be read anew for each connection.
+    pub fn tcp_server_config(&self) -> Arc<ArcSwap<ServerConfig>> {
+        Arc::clone(&self.tcp_config)
     }
 
     pub fn build_quic_server_config(&self) -> Result<quinn::ServerConfig, ProxyError> {
@@ -243,7 +292,7 @@ impl DynamicTlsManager {
             .with_safe_default_protocol_versions()
             .map_err(|e| ProxyError::Tls(format!("TLS protocol version error: {e}")))?
             .with_client_cert_verifier(
-                Arc::clone(&self.client_verifier) as Arc<dyn ClientCertVerifier>,
+                Arc::clone(&self.client_verifier) as Arc<dyn ClientCertVerifier>
             )
             .with_cert_resolver(Arc::clone(&self.cert_resolver) as Arc<dyn ResolvesServerCert>);
         tls_cfg.max_early_data_size = 0;
@@ -255,14 +304,35 @@ impl DynamicTlsManager {
     }
 }
 
-fn build_client_verifier_state(cfg: &DownstreamTlsConfig) -> Result<ClientVerifierState, ProxyError> {
+fn build_tcp_server_config(
+    client_verifier: &Arc<DynamicClientCertVerifier>,
+    cert_resolver: &Arc<DynamicCertResolver>,
+) -> Result<Arc<ServerConfig>, ProxyError> {
+    let mut cfg = ServerConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProxyError::Tls(format!("TLS protocol version error: {e}")))?
+        .with_client_cert_verifier(Arc::clone(client_verifier) as Arc<dyn ClientCertVerifier>)
+        .with_cert_resolver(Arc::clone(cert_resolver) as Arc<dyn ResolvesServerCert>);
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+fn build_client_verifier_state(
+    cfg: &DownstreamTlsConfig,
+) -> Result<(ClientAuthRules, ClientVerifierState), ProxyError> {
+    let mut rules = ClientAuthRules {
+        mode: cfg.client_auth,
+        ca_certs: Vec::new(),
+    };
     if cfg.client_auth == ClientAuthMode::Off {
-        return Ok(ClientVerifierState::Disabled);
+        return Ok((rules, ClientVerifierState::Disabled));
     }
     let ca_path = cfg.client_ca_path.as_ref().ok_or_else(|| {
         ProxyError::Tls("client_ca_path required for mTLS client verification".to_string())
     })?;
-    let roots = load_root_store(ca_path)?;
+    rules.ca_certs = load_certs(ca_path)?;
+    let roots = root_store(rules.ca_certs.clone(), ca_path)?;
+    rules.ca_certs.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
     let builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), ring_provider());
     let builder = if cfg.client_auth == ClientAuthMode::Optional {
         builder.allow_unauthenticated()
@@ -272,14 +342,13 @@ fn build_client_verifier_state(cfg: &DownstreamTlsConfig) -> Result<ClientVerifi
     let verifier = builder
         .build()
         .map_err(|e| ProxyError::Tls(format!("failed to build client cert verifier: {e}")))?;
-    Ok(ClientVerifierState::Active(verifier))
+    Ok((rules, ClientVerifierState::Active(verifier)))
 }
 
 pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ProxyError> {
-    let file = File::open(path)
+    let raw = std::fs::read(path)
         .map_err(|e| ProxyError::Tls(format!("failed to open cert {}: {e}", path.display())))?;
-    let mut reader = BufReader::new(file);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&raw)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ProxyError::Tls(format!("failed to parse cert {}: {e}", path.display())))?;
     if certs.is_empty() {
@@ -292,26 +361,52 @@ pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ProxyErro
 }
 
 pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, ProxyError> {
-    let file = File::open(path)
+    let raw = std::fs::read(path)
         .map_err(|e| ProxyError::Tls(format!("failed to open key {}: {e}", path.display())))?;
-    let mut reader = BufReader::new(file);
-    let key = rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| ProxyError::Tls(format!("failed to parse key {}: {e}", path.display())))?
-        .ok_or_else(|| ProxyError::Tls(format!("no private key found in {}", path.display())))?;
-    Ok(key)
+    PrivateKeyDer::from_pem_slice(&raw).map_err(|e| {
+        ProxyError::Tls(match e {
+            pem::Error::NoItemsFound => format!("no private key found in {}", path.display()),
+            e => format!("failed to parse key {}: {e}", path.display()),
+        })
+    })
 }
 
 pub fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<CertifiedKey, ProxyError> {
     let certs = load_certs(cert_path)?;
     let key_der = load_private_key(key_path)?;
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
-        .map_err(|e| ProxyError::Tls(format!("unsupported private key {}: {e}", key_path.display())))?;
-    Ok(CertifiedKey::new(certs, signing_key))
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der).map_err(|e| {
+        ProxyError::Tls(format!(
+            "unsupported private key {}: {e}",
+            key_path.display()
+        ))
+    })?;
+    let certified_key = CertifiedKey::new(certs, signing_key);
+    match certified_key.keys_match() {
+        // `Unknown` means that this kind of key cannot be checked.
+        Ok(()) | Err(rustls::Error::InconsistentKeys(InconsistentKeys::Unknown)) => {
+            Ok(certified_key)
+        }
+        Err(rustls::Error::InconsistentKeys(_)) => Err(ProxyError::Tls(format!(
+            "certificate {} does not belong to private key {}",
+            cert_path.display(),
+            key_path.display()
+        ))),
+        Err(e) => Err(ProxyError::Tls(format!(
+            "invalid cert {}: {e}",
+            cert_path.display()
+        ))),
+    }
 }
 
 pub fn load_root_store(ca_path: &Path) -> Result<RootCertStore, ProxyError> {
+    root_store(load_certs(ca_path)?, ca_path)
+}
+
+fn root_store(
+    certs: Vec<CertificateDer<'static>>,
+    ca_path: &Path,
+) -> Result<RootCertStore, ProxyError> {
     let mut store = RootCertStore::empty();
-    let certs = load_certs(ca_path)?;
     for cert in certs {
         store
             .add(cert)

@@ -1,0 +1,71 @@
+name: benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      requests:
+        description: "Measured requests per target"
+        required: false
+        default: "20000"
+      concurrency:
+        description: "Concurrent HTTP/1.1 keep-alive connections"
+        required: false
+        default: "32"
+      warmup:
+        description: "Warmup requests per target"
+        required: false
+        default: "1000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  head-to-head:
+    name: Head-to-head HTTP/1.1 benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build aegis-proxy and aegis-bench
+        run: cargo build --locked --release -p aegis-cli --bin aegis-proxy --bin aegis-bench
+
+      - name: Build standalone pingora-proxy
+        run: cargo build --release --manifest-path benchmarks/pingora-proxy/Cargo.toml
+
+      - name: Install Envoy (best effort)
+        continue-on-error: true
+        run: |
+          if ! command -v envoy >/dev/null 2>&1; then
+            docker pull envoyproxy/envoy:v1.31-latest
+            cat <<'EOF' | sudo tee /usr/local/bin/envoy >/dev/null
+          #!/usr/bin/env bash
+          exec docker run --rm --network host -v "$PWD:$PWD" -w "$PWD" envoyproxy/envoy:v1.31-latest envoy "$@"
+          EOF
+            sudo chmod +x /usr/local/bin/envoy
+          fi
+
+      - name: Run head-to-head benchmarks
+        env:
+          REQUESTS: ${{ github.event.inputs.requests || '20000' }}
+          CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
+          WARMUP: ${{ github.event.inputs.warmup || '1000' }}
+        run: |
+          chmod +x benchmarks/run_head_to_head.sh
+          mkdir -p bench-results
+          benchmarks/run_head_to_head.sh | tee bench-results/summary.md
+          {
+            echo "## Head-to-Head HTTP/1.1 Benchmark Results"
+            echo ""
+            cat bench-results/summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: bench-results/summary.md

@@ -1,13 +1,14 @@
+use crate::sync::{Arc, AtomicU64, AtomicUsize, Mutex, Ordering};
 use aegis_config::AdaptiveConcurrencyConfig;
-use parking_lot::Mutex;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Little's Law ($L = \lambda \cdot W$) + Vegas/Gradient adaptive concurrency limiter.
 pub struct AdaptiveConcurrencyLimiter {
     config: AdaptiveConcurrencyConfig,
-    in_flight: AtomicUsize,
+    /// Shared with the limiter that this one replaced on a reload, whose permits are
+    /// still held by running requests.
+    in_flight: Arc<AtomicUsize>,
     current_limit: AtomicUsize,
     total_admitted: AtomicU64,
     total_shed: AtomicU64,
@@ -38,35 +39,36 @@ pub struct ConcurrencySnapshot {
     pub total_shed: u64,
 }
 
-pub struct ConcurrencyPermit<'a> {
-    limiter: &'a AdaptiveConcurrencyLimiter,
-    start: Instant,
+pub struct ConcurrencyPermit {
+    limiter: Arc<AdaptiveConcurrencyLimiter>,
     completed: bool,
 }
 
-impl ConcurrencyPermit<'_> {
-    pub fn complete(&mut self) {
+impl ConcurrencyPermit {
+    /// Records the latency of the attempt that was answered. A request that was refused or
+    /// failed has none: how fast that went says nothing about how many the upstream can
+    /// handle. The slot itself stays taken until the permit is dropped.
+    pub fn complete(&mut self, latency: Duration) {
         if !self.completed {
             self.completed = true;
-            self.limiter.record_rtt(self.start.elapsed());
+            self.limiter.record_rtt(latency);
         }
     }
 }
 
-impl Drop for ConcurrencyPermit<'_> {
+impl Drop for ConcurrencyPermit {
     fn drop(&mut self) {
         self.limiter.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if !self.completed {
-            self.limiter.record_rtt(self.start.elapsed());
-        }
     }
 }
 
 impl AdaptiveConcurrencyLimiter {
     pub fn new(config: AdaptiveConcurrencyConfig) -> Self {
-        let initial = config.initial_limit.clamp(config.min_limit, config.max_limit);
+        let initial = config
+            .initial_limit
+            .clamp(config.min_limit, config.max_limit);
         Self {
-            in_flight: AtomicUsize::new(0),
+            in_flight: Arc::new(AtomicUsize::new(0)),
             current_limit: AtomicUsize::new(initial),
             total_admitted: AtomicU64::new(0),
             total_shed: AtomicU64::new(0),
@@ -84,25 +86,34 @@ impl AdaptiveConcurrencyLimiter {
         }
     }
 
-    pub fn try_acquire(&self) -> Option<ConcurrencyPermit<'_>> {
-        let limit = self.current_limit.load(Ordering::Acquire);
-        let mut current = self.in_flight.load(Ordering::Acquire);
+    #[cfg(not(loom))]
+    pub fn try_acquire(self: &Arc<Self>) -> Option<ConcurrencyPermit> {
+        Self::try_acquire_ref(self)
+    }
+
+    #[cfg(loom)]
+    pub fn try_acquire(limiter: &Arc<Self>) -> Option<ConcurrencyPermit> {
+        Self::try_acquire_ref(limiter)
+    }
+
+    fn try_acquire_ref(limiter: &Arc<Self>) -> Option<ConcurrencyPermit> {
+        let limit = limiter.current_limit.load(Ordering::Acquire);
+        let mut current = limiter.in_flight.load(Ordering::Acquire);
         loop {
             if current >= limit {
-                self.total_shed.fetch_add(1, Ordering::Relaxed);
+                limiter.total_shed.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            match self.in_flight.compare_exchange_weak(
+            match limiter.in_flight.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.total_admitted.fetch_add(1, Ordering::Relaxed);
+                    limiter.total_admitted.fetch_add(1, Ordering::Relaxed);
                     return Some(ConcurrencyPermit {
-                        limiter: self,
-                        start: Instant::now(),
+                        limiter: Arc::clone(limiter),
                         completed: false,
                     });
                 }
@@ -155,7 +166,8 @@ impl AdaptiveConcurrencyLimiter {
 
         // Vegas/Gradient queuing detector
         let threshold_rtt = min_rtt_ns * self.config.tolerance;
-        let gradient = (threshold_rtt / sample_rtt_ns.max(1.0)).clamp(self.config.backoff_ratio, 1.0);
+        let gradient =
+            (threshold_rtt / sample_rtt_ns.max(1.0)).clamp(self.config.backoff_ratio, 1.0);
         let queue_headroom = st.smoothed_limit.sqrt().max(1.0);
 
         let target = if gradient < 1.0 {
@@ -166,8 +178,8 @@ impl AdaptiveConcurrencyLimiter {
             st.smoothed_limit.max(littles_law_limit) + queue_headroom
         };
 
-        let smoothed = st.smoothed_limit * (1.0 - self.config.smoothing)
-            + target * self.config.smoothing;
+        let smoothed =
+            st.smoothed_limit * (1.0 - self.config.smoothing) + target * self.config.smoothing;
         let clamped = smoothed.clamp(self.config.min_limit as f64, self.config.max_limit as f64);
         st.smoothed_limit = clamped;
         self.current_limit
@@ -182,7 +194,17 @@ impl AdaptiveConcurrencyLimiter {
         self.current_limit.load(Ordering::Acquire)
     }
 
-    pub fn copy_state_from(&self, prev: &Self) {
+    /// A limiter that takes over from `prev`, including the requests in flight.
+    pub fn replacing(config: AdaptiveConcurrencyConfig, prev: &Self) -> Self {
+        let new = Self {
+            in_flight: Arc::clone(&prev.in_flight),
+            ..Self::new(config)
+        };
+        new.copy_state_from(prev);
+        new
+    }
+
+    fn copy_state_from(&self, prev: &Self) {
         let src = prev.state.lock();
         let mut dst = self.state.lock();
         dst.min_rtt_ns = src.min_rtt_ns;
