@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "aegis-wasm-test-guest"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+lto = true

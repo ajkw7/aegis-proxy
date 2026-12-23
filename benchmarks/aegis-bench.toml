@@ -1,0 +1,22 @@
+# Minimal HTTP/1.1 reverse-proxy benchmark configuration
+node_id = "aegis-bench"
+
+[listeners]
+http_addr = "127.0.0.1:18080"
+admin_addr = "127.0.0.1:19090"
+drain_timeout_ms = 5000
+
+[[clusters]]
+name = "bench-upstream"
+lb_policy = "peak_ewma"
+ewma_decay_ms = 10000
+connect_timeout_ms = 3000
+request_timeout_ms = 10000
+endpoints = [
+    { url = "http://127.0.0.1:18081", weight = 1 },
+]
+
+[[routes]]
+name = "root"
+path_match = { type = "prefix", value = "/" }
+backends = [{ cluster = "bench-upstream", weight = 1 }]

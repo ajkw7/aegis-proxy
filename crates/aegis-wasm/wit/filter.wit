@@ -1,0 +1,49 @@
+package aegis:filter@0.1.0;
+
+interface host {
+    enum log-level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    enum filter-error {
+        invalid-phase,
+        invalid-argument,
+        blocked-header,
+        mutation-limit-exceeded,
+    }
+
+    get-method: func() -> string;
+    get-path: func() -> string;
+    set-path: func(path: string) -> result<_, filter-error>;
+    get-status: func() -> option<u16>;
+    set-status: func(code: u16) -> result<_, filter-error>;
+    get-header: func(name: string) -> option<string>;
+    set-header: func(name: string, value: string) -> result<_, filter-error>;
+    remove-header: func(name: string) -> result<_, filter-error>;
+    get-config: func() -> string;
+    log: func(level: log-level, message: string);
+}
+
+interface hooks {
+    record local-response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+
+    variant request-action {
+        continue,
+        short-circuit(local-response),
+    }
+
+    on-request-headers: func() -> request-action;
+    on-response-headers: func();
+}
+
+world proxy-filter {
+    import host;
+    export hooks;
+}

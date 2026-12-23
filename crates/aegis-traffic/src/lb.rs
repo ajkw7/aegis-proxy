@@ -1,4 +1,4 @@
-use aegis_config::{CircuitBreakerConfig, LoadBalancerPolicy};
+use aegis_config::{LoadBalancerPolicy, redacted_url};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -83,8 +83,12 @@ impl EwmaEstimator {
 
 pub struct EndpointState {
     pub url: String,
+    /// The URL without credentials, for responses and logs.
+    pub public_url: String,
     pub weight: u32,
-    pub in_flight: AtomicUsize,
+    /// Shared with the state that this one replaced on a reload, whose requests may still
+    /// be running.
+    pub in_flight: Arc<AtomicUsize>,
     pub healthy: AtomicBool,
     pub ewma: EwmaEstimator,
     pub circuit_breaker: Option<Arc<CircuitBreaker>>,
@@ -97,15 +101,16 @@ impl EndpointState {
         url: String,
         weight: u32,
         decay: Duration,
-        cb_cfg: Option<&CircuitBreakerConfig>,
+        circuit_breaker: Option<CircuitBreaker>,
     ) -> Self {
         Self {
+            public_url: redacted_url(&url),
             url,
             weight: weight.max(1),
-            in_flight: AtomicUsize::new(0),
+            in_flight: Arc::new(AtomicUsize::new(0)),
             healthy: AtomicBool::new(true),
             ewma: EwmaEstimator::new(decay),
-            circuit_breaker: cb_cfg.map(|c| Arc::new(CircuitBreaker::new(c.clone()))),
+            circuit_breaker: circuit_breaker.map(Arc::new),
             total_requests: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
         }
@@ -137,12 +142,9 @@ impl EndpointState {
     }
 
     pub fn snapshot(&self) -> EndpointSnapshot {
-        let cb_state = self
-            .circuit_breaker
-            .as_ref()
-            .map(|cb| cb.state_name());
+        let cb_state = self.circuit_breaker.as_ref().map(|cb| cb.state_name());
         EndpointSnapshot {
-            url: self.url.clone(),
+            url: self.public_url.clone(),
             weight: self.weight,
             healthy: self.is_healthy(),
             in_flight: self.in_flight.load(Ordering::Relaxed),
@@ -170,16 +172,23 @@ pub struct SelectedEndpoint {
     pub endpoint: Arc<EndpointState>,
     permit_kind: Option<CircuitPermitKind>,
     start: Instant,
+    latency: Option<Duration>,
     completed: bool,
 }
 
 impl SelectedEndpoint {
+    /// Fixes the latency that will be recorded with the outcome: the time until now,
+    /// less what was spent `waiting` for the client.
+    pub fn response_started(&mut self, waiting: Duration) {
+        self.latency = Some(self.start.elapsed().saturating_sub(waiting));
+    }
+
     pub fn record_outcome(&mut self, is_success: bool) {
         if self.completed {
             return;
         }
         self.completed = true;
-        let rtt = self.start.elapsed();
+        let rtt = self.latency.unwrap_or_else(|| self.start.elapsed());
         self.endpoint.total_requests.fetch_add(1, Ordering::Relaxed);
         if is_success {
             self.endpoint.ewma.observe(rtt);
@@ -238,18 +247,21 @@ impl LoadBalancer {
 
     /// Carry forward learned EWMA RTT, health, counters, and circuit breaker state
     /// across zero-downtime config reloads for matching endpoint URLs.
-    pub fn merge_previous(&self, prev: &Self) {
-        let prev_map: HashMap<&str, &Arc<EndpointState>> = prev
-            .endpoints
-            .iter()
-            .map(|e| (e.url.as_str(), e))
-            .collect();
+    /// Pass `keep_health: false` when no health checker will run, because nothing
+    /// else can mark an unhealthy endpoint healthy again.
+    pub fn merge_previous(&self, prev: &Self, keep_health: bool) {
+        let prev_map: HashMap<&str, &Arc<EndpointState>> =
+            prev.endpoints.iter().map(|e| (e.url.as_str(), e)).collect();
         for ep in &self.endpoints {
             if let Some(old) = prev_map.get(ep.url.as_str()) {
-                ep.healthy.store(old.is_healthy(), Ordering::Release);
+                if keep_health {
+                    ep.set_healthy(old.is_healthy());
+                }
                 ep.ewma.copy_from(&old.ewma);
-                ep.total_requests
-                    .store(old.total_requests.load(Ordering::Relaxed), Ordering::Relaxed);
+                ep.total_requests.store(
+                    old.total_requests.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
                 ep.total_errors
                     .store(old.total_errors.load(Ordering::Relaxed), Ordering::Relaxed);
                 if let (Some(new_cb), Some(old_cb)) = (&ep.circuit_breaker, &old.circuit_breaker) {
@@ -275,23 +287,23 @@ impl LoadBalancer {
 
         if candidates.is_empty() {
             // If every endpoint was excluded by retry filter, fall back to healthy endpoints.
-            candidates = self
-                .endpoints
-                .iter()
-                .filter(|e| e.is_healthy())
-                .collect();
+            candidates = self.endpoints.iter().filter(|e| e.is_healthy()).collect();
         }
         if candidates.is_empty() {
             return Err(SelectError::NoHealthyUpstream);
         }
 
-        // Try selecting an endpoint whose circuit breaker permits the request.
-        let mut saw_circuit_open = false;
-        let max_attempts = candidates.len().min(8);
+        // The endpoint that a retry should avoid is still better than none.
+        let mut avoided: Vec<&Arc<EndpointState>> = self
+            .endpoints
+            .iter()
+            .filter(|e| e.is_healthy() && !candidates.iter().any(|c| Arc::ptr_eq(c, e)))
+            .collect();
 
-        for _ in 0..max_attempts {
+        // Pick again among the rest until a circuit breaker permits the request.
+        loop {
             if candidates.is_empty() {
-                break;
+                candidates = std::mem::take(&mut avoided);
             }
             let idx = self.pick_index(&candidates);
             let Some(chosen) = candidates.get(idx).copied() else {
@@ -302,7 +314,6 @@ impl LoadBalancer {
                 Some(cb) => match cb.allow_request() {
                     Some(kind) => Some(kind),
                     None => {
-                        saw_circuit_open = true;
                         candidates.swap_remove(idx);
                         continue;
                     }
@@ -315,15 +326,12 @@ impl LoadBalancer {
                 endpoint: Arc::clone(chosen),
                 permit_kind,
                 start: Instant::now(),
+                latency: None,
                 completed: false,
             });
         }
 
-        if saw_circuit_open {
-            Err(SelectError::CircuitOpen)
-        } else {
-            Err(SelectError::NoHealthyUpstream)
-        }
+        Err(SelectError::CircuitOpen)
     }
 
     fn pick_index(&self, candidates: &[&Arc<EndpointState>]) -> usize {

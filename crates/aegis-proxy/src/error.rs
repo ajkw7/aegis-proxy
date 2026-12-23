@@ -13,4 +13,6 @@ pub enum ProxyError {
     Upstream(String),
     #[error("runtime error: {0}")]
     Runtime(String),
+    #[error("WASM filter error: {0}")]
+    Wasm(#[from] aegis_wasm::WasmError),
 }

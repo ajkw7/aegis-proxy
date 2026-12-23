@@ -8,11 +8,20 @@ license.workspace = true
 name = "aegis-proxy"
 path = "src/main.rs"
 
+[[bin]]
+name = "aegis-bench"
+path = "src/bin/aegis_bench.rs"
+
 [dependencies]
 aegis-config.workspace = true
 aegis-proxy.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

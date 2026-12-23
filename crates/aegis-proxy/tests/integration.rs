@@ -7,13 +7,13 @@ use aegis_proxy::ProxyRuntime;
 use bytes::Bytes;
 use common::{
     MockBackend, TestCerts, fetch_peer_server_cn, get_json, h3_request, make_http_client,
-    make_https_h2_client,
+    make_https_h2_client, wait_until,
 };
 use http::{Method, Request, StatusCode, Uri, Version};
 use http_body_util::{BodyExt, Full};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -29,17 +29,24 @@ async fn test_http1_http2_http3_e2e() {
             https_addr: Some("127.0.0.1:0".into()),
             http3_addr: Some("127.0.0.1:0".into()),
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: Some(DownstreamTlsConfig {
-            cert_path: certs.server_cert.clone(),
-            key_path: certs.server_key.clone(),
+            cert_path: Some(certs.server_cert.clone()),
+            key_path: Some(certs.server_key.clone()),
             client_auth: ClientAuthMode::Off,
             client_ca_path: None,
             forward_client_cert_headers: false,
+            spiffe: false,
+            allowed_spiffe_ids: vec![],
+            allowed_trust_domains: vec![],
         }),
+        spiffe: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "alpha".into(),
@@ -52,6 +59,7 @@ async fn test_http1_http2_http3_e2e() {
             http2_prior_knowledge: false,
             connect_timeout_ms: 2000,
             request_timeout_ms: 5000,
+            max_response_bytes: 1024 * 1024,
             tls: None,
             health_check: None,
             circuit_breaker: None,
@@ -76,7 +84,9 @@ async fn test_http1_http2_http3_e2e() {
             rate_limit: None,
             concurrency_limit: None,
             shadow: None,
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
 
     let rt = ProxyRuntime::start(cfg, None).await.unwrap();
@@ -87,12 +97,25 @@ async fn test_http1_http2_http3_e2e() {
     // 1. HTTP/1.1
     let http_client = make_http_client();
     let resp1 = http_client
-        .get(format!("http://{http_addr}/api/hello").parse::<Uri>().unwrap())
+        .get(
+            format!("http://{http_addr}/api/hello")
+                .parse::<Uri>()
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
-    let alt_svc = resp1.headers().get("alt-svc").unwrap().to_str().unwrap().to_string();
-    assert!(alt_svc.contains(&format!(":{}\"", h3_addr.port())), "unexpected alt-svc: {alt_svc}");
+    let alt_svc = resp1
+        .headers()
+        .get("alt-svc")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        alt_svc.contains(&format!(":{}\"", h3_addr.port())),
+        "unexpected alt-svc: {alt_svc}"
+    );
     let body1: serde_json::Value =
         serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body1["backend"], "alpha");
@@ -144,17 +167,24 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
             https_addr: Some("127.0.0.1:0".into()),
             http3_addr: Some("127.0.0.1:0".into()),
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: Some(DownstreamTlsConfig {
-            cert_path: certs.server_cert.clone(),
-            key_path: certs.server_key.clone(),
+            cert_path: Some(certs.server_cert.clone()),
+            key_path: Some(certs.server_key.clone()),
             client_auth: ClientAuthMode::Required,
             client_ca_path: Some(certs.ca_cert.clone()),
             forward_client_cert_headers: true,
+            spiffe: false,
+            allowed_spiffe_ids: vec![],
+            allowed_trust_domains: vec![],
         }),
+        spiffe: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "secure-backend".into(),
@@ -167,12 +197,16 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
             http2_prior_knowledge: false,
             connect_timeout_ms: 2000,
             request_timeout_ms: 5000,
+            max_response_bytes: 1024 * 1024,
             tls: Some(UpstreamTlsConfig {
                 ca_path: Some(certs.ca_cert.clone()),
                 client_cert_path: Some(certs.client_cert.clone()),
                 client_key_path: Some(certs.client_key.clone()),
                 sni: Some("localhost".into()),
                 insecure_skip_verify: false,
+                spiffe: false,
+                allowed_spiffe_ids: vec![],
+                allowed_trust_domains: vec![],
             }),
             health_check: None,
             circuit_breaker: None,
@@ -197,7 +231,9 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
             rate_limit: None,
             concurrency_limit: None,
             shadow: None,
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
 
     let rt = ProxyRuntime::start(cfg, None).await.unwrap();
@@ -205,7 +241,10 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
     let h3_port = rt.bound_addrs.http3.unwrap().port();
 
     // H2 with valid client cert succeeds, strips spoofed header, injects real CN.
-    let valid_h2 = make_https_h2_client(&certs.ca_cert, Some((&certs.client_cert, &certs.client_key)));
+    let valid_h2 = make_https_h2_client(
+        &certs.ca_cert,
+        Some((&certs.client_cert, &certs.client_key)),
+    );
     let req = Request::builder()
         .method(Method::GET)
         .uri(format!("https://localhost:{https_port}/secret"))
@@ -223,7 +262,11 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
     let no_cert_h2 = make_https_h2_client(&certs.ca_cert, None);
     assert!(
         no_cert_h2
-            .get(format!("https://localhost:{https_port}/secret").parse().unwrap())
+            .get(
+                format!("https://localhost:{https_port}/secret")
+                    .parse()
+                    .unwrap()
+            )
             .await
             .is_err()
     );
@@ -235,7 +278,11 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
     );
     assert!(
         bad_h2
-            .get(format!("https://localhost:{https_port}/secret").parse().unwrap())
+            .get(
+                format!("https://localhost:{https_port}/secret")
+                    .parse()
+                    .unwrap()
+            )
             .await
             .is_err()
     );
@@ -258,9 +305,17 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
 
     // H3 without client cert fails handshake.
     assert!(
-        h3_request(h3_port, &certs.ca_cert, None, Method::GET, "/secret", vec![], Bytes::new())
-            .await
-            .is_err()
+        h3_request(
+            h3_port,
+            &certs.ca_cert,
+            None,
+            Method::GET,
+            "/secret",
+            vec![],
+            Bytes::new()
+        )
+        .await
+        .is_err()
     );
 
     // H3 with untrusted client cert fails handshake.
@@ -299,26 +354,37 @@ async fn test_zero_downtime_config_and_tls_reload() {
             https_addr: Some("127.0.0.1:0".into()),
             http3_addr: None,
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: Some(DownstreamTlsConfig {
-            cert_path: certs.server_cert.clone(),
-            key_path: certs.server_key.clone(),
+            cert_path: Some(certs.server_cert.clone()),
+            key_path: Some(certs.server_key.clone()),
             client_auth: ClientAuthMode::Off,
             client_ca_path: None,
             forward_client_cert_headers: false,
+            spiffe: false,
+            allowed_spiffe_ids: vec![],
+            allowed_trust_domains: vec![],
         }),
+        spiffe: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "main".into(),
             lb_policy: LoadBalancerPolicy::PeakEwma,
             ewma_decay_ms: 5000,
-            endpoints: vec![EndpointConfig { url: url_a, weight: 1 }],
+            endpoints: vec![EndpointConfig {
+                url: url_a,
+                weight: 1,
+            }],
             http2_prior_knowledge: false,
             connect_timeout_ms: 2000,
             request_timeout_ms: 5000,
+            max_response_bytes: 1024 * 1024,
             tls: None,
             health_check: None,
             circuit_breaker: None,
@@ -343,19 +409,26 @@ async fn test_zero_downtime_config_and_tls_reload() {
             rate_limit: None,
             concurrency_limit: None,
             shadow: None,
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
     std::fs::write(&cfg_path, toml::to_string(&cfg_v1).unwrap()).unwrap();
 
-    let rt = ProxyRuntime::start(cfg_v1.clone(), Some(cfg_path.clone())).await.unwrap();
+    let rt = ProxyRuntime::start(cfg_v1.clone(), Some(cfg_path.clone()))
+        .await
+        .unwrap();
     let http_addr = rt.bound_addrs.http.unwrap();
     let https_addr = rt.bound_addrs.https.unwrap();
     let admin_addr = rt.bound_addrs.admin.unwrap();
 
-    assert_eq!(fetch_peer_server_cn(https_addr, &certs.ca_cert).await, "localhost");
+    assert_eq!(
+        fetch_peer_server_cn(https_addr, &certs.ca_cert).await,
+        "localhost"
+    );
 
-    // Start a slow in-flight request to backend-a.
-    backend_a.delay_ms.store(250, Ordering::Relaxed);
+    // Start an in-flight request held inside backend-a until after the reload completes.
+    let hold_guard = backend_a.hold.write().await;
     let client = make_http_client();
     let inflight = tokio::spawn(async move {
         let resp = client
@@ -366,17 +439,27 @@ async fn test_zero_downtime_config_and_tls_reload() {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         body
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while backend_a.hits.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("in-flight request never reached backend-a");
 
     // Reload config to route to backend-b and rotate TLS server certificate.
     let mut cfg_v2 = cfg_v1;
-    cfg_v2.clusters[0].endpoints = vec![EndpointConfig { url: url_b, weight: 1 }];
+    cfg_v2.clusters[0].endpoints = vec![EndpointConfig {
+        url: url_b,
+        weight: 1,
+    }];
     if let Some(ref mut tls) = cfg_v2.tls {
-        tls.cert_path = certs.rotated_server_cert.clone();
-        tls.key_path = certs.rotated_server_key.clone();
+        tls.cert_path = Some(certs.rotated_server_cert.clone());
+        tls.key_path = Some(certs.rotated_server_key.clone());
     }
     let generation = rt.reload_config(cfg_v2).await.unwrap();
     assert_eq!(generation, 2);
+    drop(hold_guard);
 
     // In-flight request completes against backend-a without interruption.
     let inflight_json = inflight.await.unwrap();
@@ -425,23 +508,34 @@ async fn test_peak_ewma_load_balancing() {
             https_addr: None,
             http3_addr: None,
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: None,
+        spiffe: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "pool".into(),
             lb_policy: LoadBalancerPolicy::PeakEwma,
             ewma_decay_ms: 10_000,
             endpoints: vec![
-                EndpointConfig { url: fast_url, weight: 1 },
-                EndpointConfig { url: slow_url, weight: 1 },
+                EndpointConfig {
+                    url: fast_url,
+                    weight: 1,
+                },
+                EndpointConfig {
+                    url: slow_url,
+                    weight: 1,
+                },
             ],
             http2_prior_knowledge: false,
             connect_timeout_ms: 2000,
             request_timeout_ms: 5000,
+            max_response_bytes: 1024 * 1024,
             tls: None,
             health_check: None,
             circuit_breaker: None,
@@ -466,7 +560,9 @@ async fn test_peak_ewma_load_balancing() {
             rate_limit: None,
             concurrency_limit: None,
             shadow: None,
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
 
     let rt = ProxyRuntime::start(cfg, None).await.unwrap();
@@ -504,20 +600,28 @@ async fn test_adaptive_concurrency_littles_law() {
             https_addr: None,
             http3_addr: None,
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: None,
+        spiffe: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "c".into(),
             lb_policy: LoadBalancerPolicy::PeakEwma,
             ewma_decay_ms: 5000,
-            endpoints: vec![EndpointConfig { url: backend_url, weight: 1 }],
+            endpoints: vec![EndpointConfig {
+                url: backend_url,
+                weight: 1,
+            }],
             http2_prior_knowledge: false,
             connect_timeout_ms: 2000,
             request_timeout_ms: 5000,
+            max_response_bytes: 1024 * 1024,
             tls: None,
             health_check: None,
             circuit_breaker: None,
@@ -551,7 +655,9 @@ async fn test_adaptive_concurrency_littles_law() {
                 backoff_ratio: 0.6,
             }),
             shadow: None,
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
 
     let rt = ProxyRuntime::start(cfg, None).await.unwrap();
@@ -591,15 +697,21 @@ async fn test_adaptive_concurrency_littles_law() {
         }
         for h in handles {
             let (st, hdr) = h.await.unwrap();
-            if st == StatusCode::SERVICE_UNAVAILABLE && hdr.as_deref() == Some("concurrency-limit") {
+            if st == StatusCode::SERVICE_UNAVAILABLE && hdr.as_deref() == Some("concurrency-limit")
+            {
                 shed_count += 1;
             }
         }
     }
 
     let stats = get_json(&format!("http://{admin_addr}/admin/stats")).await;
-    let cur_limit = stats["route_concurrency"]["r"]["current_limit"].as_u64().unwrap();
-    assert!(shed_count > 0, "expected adaptive concurrency shedding under burst");
+    let cur_limit = stats["route_concurrency"]["r"]["current_limit"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        shed_count > 0,
+        "expected adaptive concurrency shedding under burst"
+    );
     assert!(
         cur_limit < 8,
         "expected limit to contract below initial 8 after latency spike, got {cur_limit}"
@@ -620,20 +732,28 @@ async fn test_circuit_breaker_open_half_open_recovery() {
             https_addr: None,
             http3_addr: None,
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: None,
+        spiffe: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "c".into(),
             lb_policy: LoadBalancerPolicy::PeakEwma,
             ewma_decay_ms: 5000,
-            endpoints: vec![EndpointConfig { url: backend_url, weight: 1 }],
+            endpoints: vec![EndpointConfig {
+                url: backend_url,
+                weight: 1,
+            }],
             http2_prior_knowledge: false,
             connect_timeout_ms: 2000,
             request_timeout_ms: 5000,
+            max_response_bytes: 1024 * 1024,
             tls: None,
             health_check: None,
             circuit_breaker: Some(CircuitBreakerConfig {
@@ -667,7 +787,9 @@ async fn test_circuit_breaker_open_half_open_recovery() {
             rate_limit: None,
             concurrency_limit: None,
             shadow: None,
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
 
     let rt = ProxyRuntime::start(cfg, None).await.unwrap();
@@ -692,7 +814,12 @@ async fn test_circuit_breaker_open_half_open_recovery() {
         .unwrap();
     assert_eq!(fast_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
-        fast_fail.headers().get("x-aegis-circuit").unwrap().to_str().unwrap(),
+        fast_fail
+            .headers()
+            .get("x-aegis-circuit")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "open"
     );
     assert_eq!(backend.hits.load(Ordering::Relaxed), hits_before_open);
@@ -710,7 +837,10 @@ async fn test_circuit_breaker_open_half_open_recovery() {
     }
 
     let stats = get_json(&format!("http://{admin_addr}/admin/stats")).await;
-    assert_eq!(stats["clusters"]["c"]["endpoints"][0]["circuit_state"], "closed");
+    assert_eq!(
+        stats["clusters"]["c"]["endpoints"][0]["circuit_state"],
+        "closed"
+    );
     rt.trigger_shutdown();
 }
 
@@ -726,17 +856,24 @@ async fn test_distributed_rate_limiting_two_proxies() {
             https_addr: None,
             http3_addr: None,
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: None,
+        spiffe: None,
         rate_limit: Some(GlobalRateLimitConfig {
             backend: RateLimitBackendConfig::PeerSync {
                 peers,
                 sync_interval_ms: 20,
                 auth_token: Some("cluster-secret".into()),
                 window_ms: 2_000,
+                spiffe: false,
+                allowed_spiffe_ids: vec![],
+                allowed_trust_domains: vec![],
             },
         }),
         clusters: vec![ClusterConfig {
@@ -750,6 +887,7 @@ async fn test_distributed_rate_limiting_two_proxies() {
             http2_prior_knowledge: false,
             connect_timeout_ms: 2000,
             request_timeout_ms: 5000,
+            max_response_bytes: 1024 * 1024,
             tls: None,
             health_check: None,
             circuit_breaker: None,
@@ -772,25 +910,27 @@ async fn test_distributed_rate_limiting_two_proxies() {
             timeout_ms: None,
             retries: None,
             rate_limit: Some(RouteRateLimitConfig {
-                requests_per_second: 5.0,
+                // Too slow to give anything back while the test runs.
+                requests_per_second: 0.1,
                 burst: 10,
                 key_by: RateLimitKeyBy::Header("x-api-key".into()),
             }),
             concurrency_limit: None,
             shadow: None,
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
 
-    let rt_a = ProxyRuntime::start(make_cfg("node-a", vec![]), None).await.unwrap();
+    let rt_a = ProxyRuntime::start(make_cfg("node-a", vec![]), None)
+        .await
+        .unwrap();
     let admin_a = rt_a.bound_addrs.admin.unwrap();
     let http_a = rt_a.bound_addrs.http.unwrap();
 
-    let rt_b = ProxyRuntime::start(
-        make_cfg("node-b", vec![format!("http://{admin_a}")]),
-        None,
-    )
-    .await
-    .unwrap();
+    let rt_b = ProxyRuntime::start(make_cfg("node-b", vec![format!("http://{admin_a}")]), None)
+        .await
+        .unwrap();
     let admin_b = rt_b.bound_addrs.admin.unwrap();
     let http_b = rt_b.bound_addrs.http.unwrap();
 
@@ -839,7 +979,10 @@ async fn test_distributed_rate_limiting_two_proxies() {
         }
     }
 
-    assert_eq!(allowed_total, 10, "shared distributed quota should allow 10 total");
+    assert_eq!(
+        allowed_total, 10,
+        "shared distributed quota should allow 10 total"
+    );
     assert_eq!(rejected_b, 4, "node-b should reject 4 excess requests");
 
     rt_a.trigger_shutdown();
@@ -851,7 +994,6 @@ async fn test_traffic_shadowing_isolation_and_divergence() {
     let primary = MockBackend::new("primary");
     primary.delay_ms.store(1, Ordering::Relaxed);
     let shadow = MockBackend::new("shadow");
-    shadow.delay_ms.store(220, Ordering::Relaxed);
     shadow.fail_500.store(true, Ordering::Relaxed);
 
     let primary_url = primary.start_http().await;
@@ -864,21 +1006,29 @@ async fn test_traffic_shadowing_isolation_and_divergence() {
             https_addr: None,
             http3_addr: None,
             admin_addr: Some("127.0.0.1:0".into()),
+            admin_token: None,
             alt_svc_port: None,
             drain_timeout_ms: 1000,
             max_body_bytes: 1024 * 1024,
+            limits: Default::default(),
+            trusted_proxies: vec![],
         },
         tls: None,
+        spiffe: None,
         rate_limit: None,
         clusters: vec![
             ClusterConfig {
                 name: "primary".into(),
                 lb_policy: LoadBalancerPolicy::PeakEwma,
                 ewma_decay_ms: 5000,
-                endpoints: vec![EndpointConfig { url: primary_url, weight: 1 }],
+                endpoints: vec![EndpointConfig {
+                    url: primary_url,
+                    weight: 1,
+                }],
                 http2_prior_knowledge: false,
                 connect_timeout_ms: 2000,
                 request_timeout_ms: 5000,
+                max_response_bytes: 1024 * 1024,
                 tls: None,
                 health_check: None,
                 circuit_breaker: None,
@@ -888,10 +1038,14 @@ async fn test_traffic_shadowing_isolation_and_divergence() {
                 name: "shadow".into(),
                 lb_policy: LoadBalancerPolicy::PeakEwma,
                 ewma_decay_ms: 5000,
-                endpoints: vec![EndpointConfig { url: shadow_url, weight: 1 }],
+                endpoints: vec![EndpointConfig {
+                    url: shadow_url,
+                    weight: 1,
+                }],
                 http2_prior_knowledge: false,
                 connect_timeout_ms: 2000,
                 request_timeout_ms: 5000,
+                max_response_bytes: 1024 * 1024,
                 tls: None,
                 health_check: None,
                 circuit_breaker: None,
@@ -919,13 +1073,15 @@ async fn test_traffic_shadowing_isolation_and_divergence() {
             shadow: Some(ShadowConfig {
                 cluster: "shadow".into(),
                 percentage: 100.0,
-                timeout_ms: 1000,
+                timeout_ms: 60_000,
                 max_body_bytes: 65536,
                 max_in_flight: 32,
                 sample_header: None,
                 headers_add: HashMap::new(),
             }),
+            wasm_filters: vec![],
         }],
+        wasm_filters: vec![],
     };
 
     let rt = ProxyRuntime::start(cfg, None).await.unwrap();
@@ -933,39 +1089,49 @@ async fn test_traffic_shadowing_isolation_and_divergence() {
     let admin_addr = rt.bound_addrs.admin.unwrap();
     let client = make_http_client();
 
-    let start = Instant::now();
-    for i in 0..10 {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(format!("http://{http_addr}/orders"))
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(format!(r#"{{"id":{i}}}"#))))
-            .unwrap();
-        let resp = client.request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let _ = resp.into_body().collect().await;
-    }
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(180),
-        "primary requests should not block on slow shadow backend (took {elapsed:?})"
-    );
+    // The shadow backend answers nothing yet, so a primary request that waited for it
+    // would hang until the shadow timeout.
+    let hold = shadow.hold.write().await;
+    let primary_requests = async {
+        for i in 0..10 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{http_addr}/orders"))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(format!(r#"{{"id":{i}}}"#))))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), primary_requests)
+        .await
+        .expect("primary requests must not block on a stalled shadow backend");
+    drop(hold);
 
-    // Wait for async shadow tasks to complete.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let stats_url = format!("http://{admin_addr}/admin/stats");
+    wait_until("all shadow requests are compared", async || {
+        get_json(&stats_url).await["shadows"]["orders"]["status_mismatch_total"] == 10
+    })
+    .await;
 
-    let captured = shadow.captured.lock().await;
+    // Each shadow request is a task of its own, so they can arrive in any order.
+    let mut captured = shadow.captured.lock().await;
+    captured.sort_by(|a, b| a.body.cmp(&b.body));
     assert_eq!(captured.len(), 10);
     for (i, c) in captured.iter().enumerate() {
         assert_eq!(c.body, format!(r#"{{"id":{i}}}"#));
         assert!(
-            c.headers.iter().any(|(k, v)| k == "x-aegis-shadow" && v == "true"),
+            c.headers
+                .iter()
+                .any(|(k, v)| k == "x-aegis-shadow" && v == "true"),
             "missing x-aegis-shadow header"
         );
     }
     drop(captured);
 
-    let stats = get_json(&format!("http://{admin_addr}/admin/stats")).await;
+    let stats = get_json(&stats_url).await;
     assert_eq!(stats["shadows"]["orders"]["mirrored_total"], 10);
     assert_eq!(stats["shadows"]["orders"]["status_mismatch_total"], 10);
 
