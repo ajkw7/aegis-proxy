@@ -858,6 +858,44 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs a Redis at AEGIS_TEST_REDIS_URL"]
+    async fn nodes_share_the_limit_of_a_real_redis() {
+        let url = std::env::var("AEGIS_TEST_REDIS_URL").expect("AEGIS_TEST_REDIS_URL");
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let prefix = format!("aegis-test:{nanos}:");
+        let node = || Arc::new(RedisRateLimiter::new(&url, prefix.clone(), false).unwrap());
+        let nodes = [node(), node()];
+
+        // Slow enough that nothing is refilled meanwhile.
+        let checks: Vec<_> = (0..40)
+            .map(|i| {
+                let node = Arc::clone(&nodes[i % 2]);
+                tokio::spawn(async move { node.check("burst", 0.01, 10).await })
+            })
+            .collect();
+        let mut remaining = Vec::new();
+        for check in checks {
+            let decision = check.await.unwrap();
+            assert_eq!(decision.allowed, decision.retry_after.is_none());
+            if decision.allowed {
+                remaining.push(decision.remaining);
+            }
+        }
+        remaining.sort_unstable();
+        assert_eq!(remaining, (0..10).collect::<Vec<_>>());
+        assert!(nodes[0].check("other", 0.01, 10).await.allowed);
+
+        // Waiting as long as told is enough, and one request is all that has been refilled.
+        assert!(nodes[0].check("wait", 2.0, 1).await.allowed);
+        let refused = nodes[1].check("wait", 2.0, 1).await;
+        let wait = refused.retry_after.expect("the burst is used up");
+        assert!(wait <= Duration::from_millis(500), "{wait:?}");
+        tokio::time::sleep(wait + Duration::from_millis(5)).await;
+        assert!(nodes[1].check("wait", 2.0, 1).await.allowed);
+        assert!(!nodes[0].check("wait", 2.0, 1).await.allowed);
+    }
+
+    #[tokio::test]
     async fn a_silent_redis_costs_one_short_wait_and_is_used_again_later() {
         use std::sync::atomic::{AtomicBool, Ordering};
         for fail_open in [true, false] {

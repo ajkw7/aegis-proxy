@@ -1,7 +1,8 @@
-use aegis_config::load_config_from_path;
+use aegis_config::{ConnectionLimitsConfig, ListenersConfig, ProxyConfig, load_config_from_path};
+use aegis_gateway::{ClusterSnapshot, translate};
 use aegis_proxy::ProxyRuntime;
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
@@ -33,6 +34,27 @@ enum Command {
         #[arg(short, long, default_value = "aegis.toml")]
         output: PathBuf,
     },
+    /// Compile a Kubernetes Gateway API JSON manifest bundle into an Aegis config.
+    RenderGateway {
+        /// Path to a JSON manifest bundle (array, Kubernetes List, or structured object).
+        #[arg(short, long)]
+        manifests: PathBuf,
+        /// Optional base Aegis TOML/JSON config to merge translated clusters and routes into.
+        #[arg(short, long)]
+        base_config: Option<PathBuf>,
+        /// GatewayClass spec.controllerName to claim.
+        #[arg(long, default_value = "aegis.io/gateway-controller")]
+        controller_name: String,
+        /// Output serialization format.
+        #[arg(short, long, value_enum, default_value = "toml")]
+        format: RenderFormat,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RenderFormat {
+    Toml,
+    Json,
 }
 
 const STARTER_CONFIG: &str = r#"# Aegis L7 Reverse Proxy & Traffic Manager configuration
@@ -131,6 +153,20 @@ async fn main() -> Result<()> {
             std::fs::write(&output, STARTER_CONFIG)?;
             println!("wrote starter config to {}", output.display());
         }
+        Command::RenderGateway {
+            manifests,
+            base_config,
+            controller_name,
+            format,
+        } => {
+            let rendered = render_gateway_bundle(
+                &manifests,
+                base_config.as_deref(),
+                &controller_name,
+                format,
+            )?;
+            println!("{rendered}");
+        }
         Command::Run { config } => {
             let cfg = load_config_from_path(&config)?;
             let runtime = ProxyRuntime::start(cfg, Some(config)).await?;
@@ -157,6 +193,59 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn render_gateway_bundle(
+    manifests_path: &std::path::Path,
+    base_config_path: Option<&std::path::Path>,
+    controller_name: &str,
+    format: RenderFormat,
+) -> Result<String> {
+    let raw = std::fs::read_to_string(manifests_path)?;
+    let snapshot = ClusterSnapshot::from_manifest_json(&raw)?;
+    let base = match base_config_path {
+        Some(path) => load_config_from_path(path)?,
+        None => default_render_base_config(),
+    };
+    let output = translate(&snapshot, &base, controller_name, None);
+    for diag in &output.diagnostics {
+        eprintln!("warning: {diag}");
+    }
+    if !output.overlay.certificates.is_empty() {
+        eprintln!(
+            "warning: certificates from Secrets are not part of the rendered config; clients get the one of its [tls] section"
+        );
+    }
+    output.proxy_config.validate()?;
+    match format {
+        RenderFormat::Toml => Ok(toml::to_string_pretty(&output.proxy_config)?),
+        RenderFormat::Json => Ok(serde_json::to_string_pretty(&output.proxy_config)?),
+    }
+}
+
+fn default_render_base_config() -> ProxyConfig {
+    ProxyConfig {
+        node_id: "aegis-node-1".to_string(),
+        listeners: ListenersConfig {
+            http_addr: Some("0.0.0.0:8080".to_string()),
+            https_addr: None,
+            http3_addr: None,
+            admin_addr: Some("127.0.0.1:9090".to_string()),
+            admin_token: None,
+            alt_svc_port: None,
+            drain_timeout_ms: 15_000,
+            max_body_bytes: 10 * 1024 * 1024,
+            limits: ConnectionLimitsConfig::default(),
+            trusted_proxies: Vec::new(),
+        },
+        tls: None,
+        spiffe: None,
+        rate_limit: None,
+        gateway: None,
+        clusters: Vec::new(),
+        routes: Vec::new(),
+        wasm_filters: Vec::new(),
+    }
+}
+
 /// Ctrl+C, or SIGTERM as sent by service managers and container runtimes.
 #[cfg(unix)]
 async fn shutdown_signal() -> std::io::Result<()> {
@@ -179,5 +268,32 @@ mod tests {
     #[test]
     fn starter_config_is_valid() {
         aegis_config::parse_config_str(super::STARTER_CONFIG, false).unwrap();
+    }
+
+    #[test]
+    fn shipped_gateway_bundle_renders_valid_toml_and_json() {
+        let bundle_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gateway-api/bundle.json");
+        let toml_out = super::render_gateway_bundle(
+            &bundle_path,
+            None,
+            "aegis.io/gateway-controller",
+            super::RenderFormat::Toml,
+        )
+        .unwrap();
+        let parsed_toml = aegis_config::parse_config_str(&toml_out, false).unwrap();
+        assert_eq!(parsed_toml.clusters.len(), 2);
+        assert_eq!(parsed_toml.routes.len(), 1);
+
+        let json_out = super::render_gateway_bundle(
+            &bundle_path,
+            None,
+            "aegis.io/gateway-controller",
+            super::RenderFormat::Json,
+        )
+        .unwrap();
+        let parsed_json = aegis_config::parse_config_str(&json_out, true).unwrap();
+        assert_eq!(parsed_json.clusters.len(), 2);
+        assert_eq!(parsed_json.routes.len(), 1);
     }
 }

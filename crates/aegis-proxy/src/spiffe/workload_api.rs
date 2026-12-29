@@ -2,7 +2,7 @@ use super::{
     SpiffeSnapshot, build_certified_key_from_der, extract_spiffe_id_from_der, split_der_certs,
 };
 use crate::error::ProxyError;
-use aegis_config::SpiffeConfig;
+use aegis_config::{SpiffeConfig, validate_trust_domain};
 use aegis_traffic::MetricsRegistry;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -96,6 +96,7 @@ pub struct RawX509Svid {
 /// Decoded `federated_bundles` map entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawFederatedBundle {
+    /// The key as sent: a SPIFFE ID such as `spiffe://example.org`, or only `example.org`.
     pub trust_domain: String,
     pub bundle: Vec<u8>,
 }
@@ -410,10 +411,23 @@ fn build_snapshot_from_response(
         if fed.trust_domain.is_empty() || fed.bundle.is_empty() {
             continue;
         }
+        // The specification has the SPIFFE ID of the trust domain here; accept the bare name too.
+        let trust_domain = fed
+            .trust_domain
+            .strip_prefix("spiffe://")
+            .unwrap_or(&fed.trust_domain);
+        if let Err(err) = validate_trust_domain(trust_domain) {
+            warn!(error = %err, "ignoring a federated SPIFFE bundle");
+            continue;
+        }
+        // The node's own bundle comes with its SVID.
+        if trust_domain == spiffe_id.trust_domain() {
+            continue;
+        }
         let mut fed_certs = split_der_certs(&fed.bundle)
             .map_err(|e| ProxyError::Tls(format!("invalid federated bundle DER: {e}")))?;
         fed_certs.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
-        bundles.insert(fed.trust_domain.clone(), fed_certs);
+        bundles.insert(trust_domain.to_string(), fed_certs);
     }
 
     Ok(SpiffeSnapshot {

@@ -1,12 +1,12 @@
 use crate::connection::{ClientConnection, ServerContext, TrackedIo, drive_connection};
 use crate::pipeline::{HttpProtocol, ProxyEngine, RequestContext};
-use crate::tls::{ClientCertIdentity, extract_client_identity};
-use arc_swap::ArcSwap;
+use crate::stall::{StreamExecutor, watch};
+use crate::tls::{ClientCertIdentity, DynamicTlsManager, extract_client_identity};
 use http::Request;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -34,6 +34,7 @@ pub async fn bind_and_serve_http(
                 Ok(pair) => pair,
                 Err(err) => {
                     warn!(error = %err, "HTTP accept error");
+                    ctx.after_accept_error(&err).await;
                     continue;
                 }
             };
@@ -68,11 +69,11 @@ pub async fn bind_and_serve_http(
                             connection,
                         };
                         let req = req.map(|body| body.map_err(Into::into).boxed_unsync());
-                        Ok::<_, Infallible>(engine.handle_request(req, ctx).await)
+                        Ok::<_, Infallible>(watch(engine.handle_request(req, ctx).await))
                     }
                 });
 
-                let builder = AutoBuilder::new(TokioExecutor::new());
+                let builder = AutoBuilder::new(StreamExecutor(conn_ctx.clone()));
                 let http = builder.serve_connection_with_upgrades(io, svc);
                 drive_connection(http, &activity, &conn_ctx).await;
             });
@@ -84,7 +85,7 @@ pub async fn bind_and_serve_http(
 
 pub async fn bind_and_serve_https(
     addr: &str,
-    tls_config: Arc<ArcSwap<rustls::ServerConfig>>,
+    tls: Arc<DynamicTlsManager>,
     engine: Arc<ProxyEngine>,
     ctx: ServerContext,
 ) -> Result<SocketAddr, std::io::Error> {
@@ -101,6 +102,7 @@ pub async fn bind_and_serve_https(
                 Ok(pair) => pair,
                 Err(err) => {
                     warn!(error = %err, "HTTPS accept error");
+                    ctx.after_accept_error(&err).await;
                     continue;
                 }
             };
@@ -108,19 +110,20 @@ pub async fn bind_and_serve_https(
                 continue;
             };
             let _ = stream.set_nodelay(true);
-            let tls_config = Arc::clone(&tls_config);
+            let tls = Arc::clone(&tls);
             let engine = Arc::clone(&engine);
-            let conn_ctx = ctx.clone();
+            let conn_ctx = ctx.for_connection();
 
             ctx.tasks.spawn(async move {
+                let client_auth = tls.watch_client_auth();
                 let accept = async {
                     let hello = LazyConfigAcceptor::new(Default::default(), stream).await?;
                     // Not before the client asks to resume a session, which a reload may
                     // have ruled out in the meantime.
-                    hello.into_stream(tls_config.load_full()).await
+                    hello.into_stream(tls.tcp_server_config()).await
                 };
                 let handshake = tokio::select! {
-                    res = timeout(conn_ctx.tls_handshake_timeout, accept) => res,
+                    res = timeout(conn_ctx.limits().tls_handshake_timeout, accept) => res,
                     () = conn_ctx.drain.cancelled() => return,
                 };
                 let tls_stream = match handshake {
@@ -141,12 +144,13 @@ pub async fn bind_and_serve_https(
                 } else {
                     HttpProtocol::Http1
                 };
-                let client_cert: Option<ClientCertIdentity> = server_conn
-                    .peer_certificates()
-                    .and_then(extract_client_identity);
+                let certs = server_conn.peer_certificates().map(<[_]>::to_vec);
+                let client_cert: Option<ClientCertIdentity> =
+                    certs.as_deref().and_then(extract_client_identity);
 
                 let conn =
                     ClientConnection::new(conn_ctx.clone(), slot, Arc::clone(&engine.metrics));
+                conn.end_once(client_auth.refuses(certs));
                 let activity = Arc::clone(&conn.activity);
                 let io = TokioIo::new(TrackedIo::http(tls_stream, Arc::clone(&activity)));
                 let svc = service_fn(move |req: Request<Incoming>| {
@@ -164,11 +168,11 @@ pub async fn bind_and_serve_https(
                             connection,
                         };
                         let req = req.map(|body| body.map_err(Into::into).boxed_unsync());
-                        Ok::<_, Infallible>(engine.handle_request(req, ctx).await)
+                        Ok::<_, Infallible>(watch(engine.handle_request(req, ctx).await))
                     }
                 });
 
-                let builder = AutoBuilder::new(TokioExecutor::new());
+                let builder = AutoBuilder::new(StreamExecutor(conn_ctx.clone()));
                 let http = builder.serve_connection_with_upgrades(io, svc);
                 drive_connection(http, &activity, &conn_ctx).await;
             });

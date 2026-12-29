@@ -15,4 +15,6 @@ pub enum ProxyError {
     Runtime(String),
     #[error("WASM filter error: {0}")]
     Wasm(#[from] aegis_wasm::WasmError),
+    #[error("Gateway API error: {0}")]
+    Gateway(#[from] aegis_gateway::GatewayError),
 }

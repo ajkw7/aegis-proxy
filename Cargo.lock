@@ -16,6 +16,7 @@ name = "aegis-cli"
 version = "0.1.0"
 dependencies = [
  "aegis-config",
+ "aegis-gateway",
  "aegis-proxy",
  "anyhow",
  "bytes",
@@ -24,7 +25,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "serde_json",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -46,10 +49,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "aegis-gateway"
+version = "0.1.0"
+dependencies = [
+ "aegis-config",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "parking_lot",
+ "regex",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.22",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "aegis-proxy"
 version = "0.1.0"
 dependencies = [
  "aegis-config",
+ "aegis-gateway",
  "aegis-traffic",
  "aegis-wasm",
  "arc-swap",
@@ -80,6 +111,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "url",
  "webpki-roots 0.26.11",
  "x509-parser",
 ]

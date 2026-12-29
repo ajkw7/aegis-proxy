@@ -9,6 +9,7 @@ pub mod runtime;
 pub mod server_h3;
 pub mod server_http;
 pub mod spiffe;
+mod stall;
 pub mod tls;
 mod tunnel;
 pub mod upstream;

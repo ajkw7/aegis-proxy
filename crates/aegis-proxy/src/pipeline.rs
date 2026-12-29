@@ -2,12 +2,12 @@ use crate::body::{
     Buffered, Exchange, ProxyBody, RequestBody, RequestBodyError, ResponseBody, ResponseBodyError,
     UpstreamLease, full, peek,
 };
-use crate::connection::{ClientConnection, ServerContext};
-use crate::router::{CompiledRoute, Router};
+use crate::connection::{ClientConnection, ServerLimits};
+use crate::router::{BackendChoice, CompiledRoute, RequestLine, Router};
 use crate::tls::ClientCertIdentity;
 use crate::tunnel;
 use crate::upstream::{ClusterRuntime, FetchError, fetch, is_long_lived, send};
-use aegis_config::{IpRange, ProxyConfig, RateLimitKeyBy};
+use aegis_config::{IpRange, ProxyConfig, RateLimitKeyBy, RedirectConfig};
 use aegis_traffic::{ConcurrencyPermit, MetricsRegistry, RateLimiter, SelectError};
 use aegis_wasm::{FilterAction, FilterExecutionStats, WasmFilterRegistry};
 use arc_swap::ArcSwap;
@@ -83,7 +83,7 @@ impl RequestSource {
     async fn discard(self, ctx: &RequestContext) -> Result<(), RequestBodyError> {
         match self {
             Self::Stream(body) if ctx.protocol == HttpProtocol::Http1 => {
-                limited(body, &Exchange::new(), &ctx.connection.server)
+                limited(body, &Exchange::new(), &ctx.connection.server.limits())
                     .discard()
                     .await
             }
@@ -92,12 +92,12 @@ impl RequestSource {
     }
 }
 
-fn limited(body: ProxyBody, exchange: &Arc<Exchange>, server: &ServerContext) -> RequestBody {
+fn limited(body: ProxyBody, exchange: &Arc<Exchange>, limits: &ServerLimits) -> RequestBody {
     RequestBody::new(
         body,
         Arc::clone(exchange),
-        server.max_body_bytes,
-        server.body_read_timeout,
+        limits.max_body_bytes,
+        limits.body_read_timeout,
     )
 }
 
@@ -146,11 +146,11 @@ impl ProxyEngine {
         mut req: Request<ProxyBody>,
         ctx: &RequestContext,
     ) -> Response<ProxyBody> {
-        let server = &ctx.connection.server;
+        let limits = ctx.connection.server.limits();
         let mut client_upgrade =
             is_websocket_request(&req, ctx.protocol).then(|| hyper::upgrade::on(&mut req));
         let (parts, body) = req.into_parts();
-        if body.size_hint().lower() > server.max_body_bytes as u64 {
+        if body.size_hint().lower() > limits.max_body_bytes as u64 {
             return body_error(
                 RequestBodyError::TooLarge,
                 &[],
@@ -163,9 +163,23 @@ impl ProxyEngine {
         } else {
             RequestSource::Stream(body)
         };
+        if ctx.connection.is_refused() {
+            return reject(
+                source,
+                StatusCode::MISDIRECTED_REQUEST,
+                "client certificate no longer accepted on this connection",
+                &[],
+                state,
+                ctx,
+            )
+            .await;
+        }
         let method = parts.method;
         let orig_uri = parts.uri;
         let mut headers = parts.headers;
+        if ctx.protocol != HttpProtocol::Http1 {
+            join_cookies(&mut headers);
+        }
 
         // HTTP/2 and HTTP/3 carry host in `:authority` (uri.authority()) rather than Host header.
         let host = headers
@@ -210,11 +224,14 @@ impl ProxyEngine {
             .await;
         }
 
-        let Some(route) = state
-            .router
-            .match_request(&host, path, &method, &headers)
-            .cloned()
-        else {
+        let line = RequestLine {
+            host: &host,
+            path,
+            query: orig_uri.query(),
+            method: &method,
+            tls: ctx.tls,
+        };
+        let Some(route) = state.router.match_request(&line, &headers).cloned() else {
             return reject(
                 source,
                 StatusCode::NOT_FOUND,
@@ -358,17 +375,38 @@ impl ProxyEngine {
             }
         }
 
+        if let Some(redirect) = &route.config.redirect {
+            let target = route.rewrite_path_and_query(&path_and_query);
+            let Some(location) = redirect_location(redirect, &headers, &target) else {
+                return reject(
+                    source,
+                    StatusCode::BAD_REQUEST,
+                    "redirect needs a valid host",
+                    &extra_resp_headers,
+                    state,
+                    ctx,
+                )
+                .await;
+            };
+            let status = StatusCode::from_u16(redirect.status).unwrap_or(StatusCode::FOUND);
+            let mut resp = reject(source, status, "", &extra_resp_headers, state, ctx).await;
+            if resp.status() == status {
+                route.response_headers.apply(resp.headers_mut());
+                resp.headers_mut().insert(header::LOCATION, location);
+            }
+            return resp;
+        }
+
         // 2. Select backend cluster.
-        let Some(backend_sel) = route.pick_backend() else {
-            return reject(
-                source,
-                StatusCode::BAD_GATEWAY,
-                "route has no backend cluster",
-                &extra_resp_headers,
-                state,
-                ctx,
-            )
-            .await;
+        let backend_sel = match route.pick_backend() {
+            Some(BackendChoice::Cluster(backend)) => backend,
+            choice => {
+                let (status, msg) = match choice {
+                    Some(BackendChoice::Status(status)) => (status, "no usable backend"),
+                    _ => (StatusCode::BAD_GATEWAY, "route has no backend cluster"),
+                };
+                return reject(source, status, msg, &extra_resp_headers, state, ctx).await;
+            }
         };
         let Some(cluster) = state.clusters.get(&backend_sel.cluster).cloned() else {
             return reject(
@@ -393,7 +431,7 @@ impl ProxyEngine {
             RequestSource::Stream(body)
                 if rarely_has_body(&method) && body.size_hint().exact().is_none() =>
             {
-                let peeked = tokio::time::timeout(server.body_read_timeout, peek(body)).await;
+                let peeked = tokio::time::timeout(limits.body_read_timeout, peek(body)).await;
                 let peeked = match peeked {
                     Ok(Ok(Some(body))) => Ok(RequestSource::Stream(body)),
                     Ok(Ok(None)) => Ok(RequestSource::Held(Buffered::default())),
@@ -419,7 +457,7 @@ impl ProxyEngine {
         if max_attempts > 1
             && let RequestSource::Stream(body) = source
         {
-            match Buffered::read(limited(body, &Exchange::new(), server)).await {
+            match Buffered::read(limited(body, &Exchange::new(), &limits)).await {
                 Ok(held) => source = RequestSource::Held(held),
                 Err(err) => {
                     return body_error(err, &extra_resp_headers, state.alt_svc_port, ctx.protocol);
@@ -479,15 +517,8 @@ impl ProxyEngine {
             None => None,
         };
 
-        // Apply route request header additions.
-        for (k, v) in &route.config.request_headers_add {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                headers.insert(name, val);
-            }
-        }
+        route.request_headers.apply(&mut headers);
+        join_cookies(&mut headers);
 
         let rewritten_pq = route.rewrite_path_and_query(&path_and_query);
         let timeout = Duration::from_millis(
@@ -508,7 +539,30 @@ impl ProxyEngine {
         let mut last_err_status = StatusCode::BAD_GATEWAY;
         let mut last_err_msg = "upstream request failed".to_string();
 
+        // Requests with retries are read completely beforehand, so that the client's own time
+        // does not count here either.
+        let started = Instant::now();
+        let total_timeout = route.config.total_timeout_ms.map(Duration::from_millis);
+        let backoff = Duration::from_millis(retry_cfg.map_or(0, |rc| rc.backoff_ms));
+        let can_retry = |attempt: u32| {
+            attempt + 1 < max_attempts
+                && total_timeout.is_none_or(|total| started.elapsed() + backoff < total)
+        };
+
         for attempt in 0..max_attempts {
+            let timeout = match total_timeout {
+                Some(total) if attempt == 0 => timeout.min(total),
+                Some(total) => {
+                    let left = total.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        last_err_status = StatusCode::GATEWAY_TIMEOUT;
+                        last_err_msg = "request timed out".to_string();
+                        break;
+                    }
+                    timeout.min(left)
+                }
+                None => timeout,
+            };
             let mut selected = match cluster.lb.select(last_exclude.as_deref()) {
                 Ok(s) => s,
                 Err(SelectError::CircuitOpen) => {
@@ -537,16 +591,40 @@ impl ProxyEngine {
             let ep_url = selected.endpoint.url.clone();
             last_exclude = Some(ep_url.clone());
 
-            let target_str = format!("{}{}", ep_url.trim_end_matches('/'), rewritten_pq);
-            let Ok(target_uri) = target_str.parse::<Uri>() else {
-                selected.record_outcome(false);
-                last_err_msg = "invalid upstream URI".to_string();
-                continue;
+            let target_uri = match upstream_uri(&ep_url, &rewritten_pq) {
+                Ok(uri) => uri,
+                Err(TargetError::TooLong) => {
+                    // Says nothing about the endpoint.
+                    drop(selected);
+                    drop(permits);
+                    return reject(
+                        source,
+                        StatusCode::URI_TOO_LONG,
+                        "request URI too long",
+                        &extra_resp_headers,
+                        state,
+                        ctx,
+                    )
+                    .await;
+                }
+                Err(TargetError::Invalid) => {
+                    selected.record_outcome(false);
+                    last_err_msg = "invalid upstream URI".to_string();
+                    continue;
+                }
             };
 
             let mut out_headers = headers.clone();
-            // Let hyper derive the Host header matching the upstream URI authority.
-            out_headers.remove(HOST);
+            // Let hyper derive the Host header matching the upstream URI authority,
+            // unless the route explicitly overrides Host via request_headers_add.
+            let explicit_host = route
+                .config
+                .request_headers_add
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("host"));
+            if !explicit_host {
+                out_headers.remove(HOST);
+            }
             // Likewise the framing, which can differ from that of the incoming request.
             out_headers.remove(header::CONTENT_LENGTH);
             if client_upgrade.is_some() {
@@ -563,7 +641,7 @@ impl ProxyEngine {
                 }
                 // Happens once at most: without retries there is a single attempt.
                 RequestSource::Stream(body) => {
-                    let mut body = limited(body, &exchange, server);
+                    let mut body = limited(body, &exchange, &limits);
                     if shadowed && let Some(dispatcher) = &route.shadow_dispatcher {
                         let (tx, rx) = oneshot::channel();
                         body.copy_to(dispatcher.config.max_body_bytes, tx);
@@ -615,17 +693,13 @@ impl ProxyEngine {
                     let status = up_resp.status();
                     let is_server_err = status.is_server_error();
 
-                    let should_retry = attempt + 1 < max_attempts
+                    let should_retry = can_retry(attempt)
                         && retry_cfg
                             .is_some_and(|rc| rc.retry_on_statuses.contains(&status.as_u16()));
                     if should_retry {
                         selected.response_started(exchange.client_wait());
                         selected.record_outcome(!is_server_err);
-                        if let Some(rc) = retry_cfg
-                            && rc.backoff_ms > 0
-                        {
-                            tokio::time::sleep(Duration::from_millis(rc.backoff_ms)).await;
-                        }
+                        tokio::time::sleep(backoff).await;
                         continue;
                     }
 
@@ -667,7 +741,7 @@ impl ProxyEngine {
                             success: true,
                             permits: std::mem::take(&mut permits),
                         };
-                        server.tasks.spawn(tunnel::run(
+                        ctx.connection.server.tasks.spawn(tunnel::run(
                             client,
                             upstream,
                             ctx.connection.clone(),
@@ -676,7 +750,7 @@ impl ProxyEngine {
                         full(Bytes::new())
                     } else {
                         if long_lived {
-                            exchange.make_long_lived(server.stream_idle_timeout);
+                            exchange.make_long_lived(limits.stream_idle_timeout);
                         }
                         let up_body =
                             ResponseBody::new(up_body, Arc::clone(&exchange), timeout, max_bytes);
@@ -733,14 +807,7 @@ impl ProxyEngine {
                     if status == StatusCode::SWITCHING_PROTOCOLS {
                         set_upgrade_headers(&mut resp_headers);
                     }
-                    for (k, v) in &route.config.response_headers_add {
-                        if let (Ok(name), Ok(val)) = (
-                            HeaderName::from_bytes(k.as_bytes()),
-                            HeaderValue::from_str(v),
-                        ) {
-                            resp_headers.insert(name, val);
-                        }
-                    }
+                    route.response_headers.apply(&mut resp_headers);
                     for (k, v) in &extra_resp_headers {
                         resp_headers.insert(k.clone(), v.clone());
                     }
@@ -797,23 +864,19 @@ impl ProxyEngine {
                     selected.record_outcome(false);
                     last_err_status = StatusCode::BAD_GATEWAY;
                     last_err_msg = format!("upstream connect/send error: {err}");
-                    if attempt + 1 < max_attempts
-                        && let Some(rc) = retry_cfg
-                        && rc.backoff_ms > 0
-                    {
-                        tokio::time::sleep(Duration::from_millis(rc.backoff_ms)).await;
+                    if !can_retry(attempt) {
+                        break;
                     }
+                    tokio::time::sleep(backoff).await;
                 }
                 Err(FetchError::Timeout) => {
                     selected.record_outcome(false);
                     last_err_status = StatusCode::GATEWAY_TIMEOUT;
                     last_err_msg = "upstream request timed out".to_string();
-                    if attempt + 1 < max_attempts
-                        && let Some(rc) = retry_cfg
-                        && rc.backoff_ms > 0
-                    {
-                        tokio::time::sleep(Duration::from_millis(rc.backoff_ms)).await;
+                    if !can_retry(attempt) {
+                        break;
                     }
+                    tokio::time::sleep(backoff).await;
                 }
             }
         }
@@ -873,6 +936,37 @@ fn record_latency(permits: &mut [Option<ConcurrencyPermit>], latency: Duration) 
     }
 }
 
+/// Where a redirect leads. The forwarding headers say how the client reached the proxy; `None`
+/// if they are needed but do not name a host.
+fn redirect_location(
+    redirect: &RedirectConfig,
+    headers: &HeaderMap,
+    path_and_query: &str,
+) -> Option<HeaderValue> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let requested = header("x-forwarded-host")
+        .filter(|host| is_host_and_port(host))
+        .and_then(|host| host.parse::<Authority>().ok());
+    let scheme = match redirect.scheme.as_deref() {
+        Some(scheme) => scheme,
+        None => header("x-forwarded-proto")?,
+    };
+    let host = match redirect.hostname.as_deref() {
+        Some(host) => host,
+        None => requested.as_ref()?.host(),
+    };
+    let port = redirect.port.or_else(|| match redirect.scheme {
+        Some(_) => None,
+        None => requested.as_ref()?.port_u16(),
+    });
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = match port {
+        Some(port) if port != default_port => format!(":{port}"),
+        _ => String::new(),
+    };
+    HeaderValue::from_str(&format!("{scheme}://{host}{port}{path_and_query}")).ok()
+}
+
 /// Whether some upstream could take a segment of the path for `.` or `..`. Other spellings
 /// of the same characters count, and so do parameters, which some servers cut off first.
 fn has_dot_segment(path: &str) -> bool {
@@ -886,6 +980,42 @@ fn has_dot_segment(path: &str) -> bool {
         let name = segment.split_once(';').map_or(segment, |(name, _)| name);
         matches!(name, "." | "..")
     })
+}
+
+/// Longest URI that [`Uri`] can hold.
+const MAX_URI_LEN: usize = u16::MAX as usize - 1;
+
+#[derive(Debug, PartialEq, Eq)]
+enum TargetError {
+    /// The client's path is too long to follow the endpoint's URL.
+    TooLong,
+    Invalid,
+}
+
+fn upstream_uri(endpoint: &str, path_and_query: &str) -> Result<Uri, TargetError> {
+    let endpoint = endpoint.trim_end_matches('/');
+    let target = format!("{endpoint}{path_and_query}");
+    target.parse().map_err(|_| {
+        if target.len() > MAX_URI_LEN && endpoint.parse::<Uri>().is_ok() {
+            TargetError::TooLong
+        } else {
+            TargetError::Invalid
+        }
+    })
+}
+
+/// HTTP/2 and HTTP/3 clients may split the cookies into several fields, which have to be one
+/// again for HTTP/1 (RFC 9113, 8.2.3).
+fn join_cookies(headers: &mut HeaderMap) {
+    let cookies: Vec<&HeaderValue> = headers.get_all(header::COOKIE).iter().collect();
+    if cookies.len() < 2 {
+        return;
+    }
+    let parts: Vec<&[u8]> = cookies.iter().map(|v| v.as_bytes()).collect();
+    if let Ok(mut joined) = HeaderValue::from_bytes(&parts.join(&b"; "[..])) {
+        joined.set_sensitive(cookies.iter().any(|v| v.is_sensitive()));
+        headers.insert(header::COOKIE, joined);
+    }
 }
 
 /// Replaces whatever the client claims about its certificate with what was verified.
@@ -1238,18 +1368,18 @@ pub(crate) fn spawn_shadow_request(
             return;
         };
 
-        let target_str = format!(
-            "{}{}",
-            selected.endpoint.url.trim_end_matches('/'),
-            rewritten_pq
-        );
-        let Ok(target_uri) = target_str.parse::<Uri>() else {
-            selected.record_outcome(false);
-            dispatcher.record_error();
-            metrics
-                .shadow_errors_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
+        let target_uri = match upstream_uri(&selected.endpoint.url, &rewritten_pq) {
+            Ok(uri) => uri,
+            Err(err) => {
+                if err == TargetError::Invalid {
+                    selected.record_outcome(false);
+                }
+                dispatcher.record_error();
+                metrics
+                    .shadow_errors_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
         };
 
         let mut s_headers = base_headers;
@@ -1331,6 +1461,24 @@ pub(crate) fn spawn_shadow_request(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_too_long_for_the_endpoint_is_not_the_endpoints_fault() {
+        let endpoint = "http://10.0.0.1:8080/";
+        let path = |len: usize| format!("/{}", "a".repeat(len - 1));
+        let room = MAX_URI_LEN - endpoint.len() + 1;
+        assert!(upstream_uri(endpoint, &path(room)).is_ok());
+        assert_eq!(
+            upstream_uri(endpoint, &path(room + 1)),
+            Err(TargetError::TooLong)
+        );
+        for (endpoint, len) in [("http://a b", 1), ("http://a b", MAX_URI_LEN)] {
+            assert_eq!(
+                upstream_uri(endpoint, &path(len)),
+                Err(TargetError::Invalid)
+            );
+        }
+    }
 
     #[test]
     fn dot_segments_are_found_in_every_spelling() {

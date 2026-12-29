@@ -1,16 +1,16 @@
 use aegis_config::ConnectionLimitsConfig;
 use aegis_traffic::MetricsRegistry;
+use arc_swap::ArcSwap;
 use hyper_util::server::graceful::GracefulConnection;
 use parking_lot::Mutex;
 use std::fmt::Display;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -19,16 +19,41 @@ use tracing::{debug, warn};
 /// Time an idle connection gets to finish its closing handshake.
 const IDLE_CLOSE_GRACE: Duration = Duration::from_secs(1);
 
-/// What every client-facing listener needs to serve and drain its connections.
-#[derive(Clone)]
-pub struct ServerContext {
+/// Pause after an accept error that would only repeat itself at once.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Protection against slow or excessive clients.
+pub struct ServerLimits {
     pub max_body_bytes: usize,
+    pub max_connections: usize,
     pub header_read_timeout: Duration,
     pub body_read_timeout: Duration,
     pub tls_handshake_timeout: Duration,
     pub stream_idle_timeout: Duration,
-    /// Connection slots, shared by all client-facing listeners.
-    slots: Arc<Semaphore>,
+    pub drain_timeout: Duration,
+}
+
+impl ServerLimits {
+    fn new(max_body_bytes: usize, drain_timeout_ms: u64, limits: &ConnectionLimitsConfig) -> Self {
+        Self {
+            max_body_bytes,
+            max_connections: limits.max_connections,
+            header_read_timeout: Duration::from_millis(limits.header_read_timeout_ms),
+            body_read_timeout: Duration::from_millis(limits.body_read_timeout_ms),
+            tls_handshake_timeout: Duration::from_millis(limits.tls_handshake_timeout_ms),
+            stream_idle_timeout: Duration::from_millis(limits.stream_idle_timeout_ms),
+            drain_timeout: Duration::from_millis(drain_timeout_ms),
+        }
+    }
+}
+
+/// What every client-facing listener needs to serve and drain its connections.
+#[derive(Clone)]
+pub struct ServerContext {
+    /// Shared by all clones, so that a reload reaches the listeners and open connections.
+    limits: Arc<ArcSwap<ServerLimits>>,
+    /// Open connections of all client-facing listeners.
+    open: Arc<AtomicUsize>,
     last_refusal_logged: Arc<Mutex<Option<Instant>>>,
     /// Accept loops and connections, so that shutdown can wait for them.
     pub tasks: TaskTracker,
@@ -41,18 +66,17 @@ pub struct ServerContext {
 impl ServerContext {
     pub fn new(
         max_body_bytes: usize,
+        drain_timeout_ms: u64,
         limits: &ConnectionLimitsConfig,
         drain: CancellationToken,
     ) -> Self {
         Self {
-            max_body_bytes,
-            header_read_timeout: Duration::from_millis(limits.header_read_timeout_ms),
-            body_read_timeout: Duration::from_millis(limits.body_read_timeout_ms),
-            tls_handshake_timeout: Duration::from_millis(limits.tls_handshake_timeout_ms),
-            stream_idle_timeout: Duration::from_millis(limits.stream_idle_timeout_ms),
-            slots: Arc::new(Semaphore::new(
-                limits.max_connections.min(Semaphore::MAX_PERMITS),
-            )),
+            limits: Arc::new(ArcSwap::from_pointee(ServerLimits::new(
+                max_body_bytes,
+                drain_timeout_ms,
+                limits,
+            ))),
+            open: Arc::new(AtomicUsize::new(0)),
             last_refusal_logged: Arc::new(Mutex::new(None)),
             tasks: TaskTracker::new(),
             drain,
@@ -60,9 +84,60 @@ impl ServerContext {
         }
     }
 
+    /// The same for a single connection, which can then also be ended alone.
+    pub(crate) fn for_connection(&self) -> Self {
+        Self {
+            drain: self.drain.child_token(),
+            abort: self.abort.child_token(),
+            ..self.clone()
+        }
+    }
+
+    /// The limits in force now.
+    pub fn limits(&self) -> Arc<ServerLimits> {
+        self.limits.load_full()
+    }
+
+    /// Open connections are kept, even if there are more than the new limit allows.
+    pub(crate) fn set_limits(
+        &self,
+        max_body_bytes: usize,
+        drain_timeout_ms: u64,
+        limits: &ConnectionLimitsConfig,
+    ) {
+        let limits = ServerLimits::new(max_body_bytes, drain_timeout_ms, limits);
+        self.limits.store(Arc::new(limits));
+    }
+
+    /// Without a pause, running out of file descriptors or memory would make an accept loop
+    /// spin: the waiting connection stays in the queue and fails again at once.
+    pub(crate) async fn after_accept_error(&self, err: &io::Error) {
+        if is_resource_exhaustion(err) {
+            tokio::select! {
+                () = self.drain.cancelled() => {}
+                () = tokio::time::sleep(ACCEPT_PAUSE) => {}
+            }
+        }
+    }
+
     /// Slot for a new connection, or `None` when the limit is reached.
-    pub(crate) fn try_slot(&self) -> Option<OwnedSemaphorePermit> {
-        let slot = Arc::clone(&self.slots).try_acquire_owned().ok();
+    pub(crate) fn try_slot(&self) -> Option<ConnectionSlot> {
+        let max = self.limits.load().max_connections;
+        let mut open = self.open.load(Ordering::Acquire);
+        let slot = loop {
+            if open >= max {
+                break None;
+            }
+            match self.open.compare_exchange_weak(
+                open,
+                open + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break Some(ConnectionSlot(Arc::clone(&self.open))),
+                Err(now) => open = now,
+            }
+        };
         if slot.is_none() {
             // At most one line per second, so that a flood does not fill the log.
             let mut last = self.last_refusal_logged.lock();
@@ -75,6 +150,28 @@ impl ServerContext {
     }
 }
 
+/// Whether the system has run out of file descriptors, buffers or memory.
+fn is_resource_exhaustion(err: &io::Error) -> bool {
+    // `ErrorKind` has no names for most of these.
+    let codes: &[i32] = if cfg!(windows) {
+        &[10024, 10055] // WSAEMFILE, WSAENOBUFS
+    } else if cfg!(any(target_os = "linux", target_os = "android")) {
+        &[23, 24, 12, 105] // ENFILE, EMFILE, ENOMEM, ENOBUFS
+    } else {
+        &[23, 24, 12, 55] // The same on macOS and the BSDs
+    };
+    err.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// Counts as an open connection until it is dropped.
+pub(crate) struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// An open client connection, as seen by the requests on it.
 ///
 /// Its slot is taken until the last clone is gone, because an upgraded connection
@@ -83,16 +180,20 @@ impl ServerContext {
 pub struct ClientConnection {
     pub server: ServerContext,
     pub(crate) activity: Arc<Activity>,
-    _open: Arc<OpenConnection>,
+    open: Arc<OpenConnection>,
 }
 
 struct OpenConnection {
     metrics: Arc<MetricsRegistry>,
-    _slot: OwnedSemaphorePermit,
+    _slot: ConnectionSlot,
+    /// The client's certificate is no longer acceptable.
+    refused: AtomicBool,
+    closed: CancellationToken,
 }
 
 impl Drop for OpenConnection {
     fn drop(&mut self) {
+        self.closed.cancel();
         self.metrics
             .active_connections
             .fetch_sub(1, Ordering::Relaxed);
@@ -102,18 +203,51 @@ impl Drop for OpenConnection {
 impl ClientConnection {
     pub(crate) fn new(
         server: ServerContext,
-        slot: OwnedSemaphorePermit,
+        slot: ConnectionSlot,
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
         metrics.active_connections.fetch_add(1, Ordering::Relaxed);
         Self {
             server,
             activity: Activity::new(),
-            _open: Arc::new(OpenConnection {
+            open: Arc::new(OpenConnection {
                 metrics,
                 _slot: slot,
+                refused: AtomicBool::new(false),
+                closed: CancellationToken::new(),
             }),
         }
+    }
+
+    /// Ends the connection once `refused` completes. Requests in progress, WebSockets
+    /// included, get as much time to finish as they do on shutdown. New ones get none.
+    ///
+    /// The server context must be the connection's own, see `ServerContext::for_connection`.
+    pub(crate) fn end_once(&self, refused: impl Future<Output = ()> + Send + 'static) {
+        let server = self.server.clone();
+        let closed = self.open.closed.clone();
+        let open = Arc::downgrade(&self.open);
+        self.server.tasks.spawn(async move {
+            tokio::select! {
+                () = closed.cancelled() => return,
+                () = refused => {}
+            }
+            if let Some(open) = open.upgrade() {
+                open.refused.store(true, Ordering::Release);
+            }
+            debug!("closing a connection: its client certificate is no longer accepted");
+            server.drain.cancel();
+            tokio::select! {
+                () = closed.cancelled() => {}
+                () = tokio::time::sleep(server.limits().drain_timeout) => server.abort.cancel(),
+            }
+        });
+    }
+
+    /// Whether requests that arrive now must be refused. The client may still send some,
+    /// until it has learned that the connection is closing.
+    pub(crate) fn is_refused(&self) -> bool {
+        self.open.refused.load(Ordering::Acquire)
     }
 
     pub(crate) fn begin_request(&self) -> ActiveRequest {
@@ -342,7 +476,7 @@ where
     C::Error: Display,
 {
     tokio::pin!(conn);
-    let mut idle_limit = ctx.header_read_timeout;
+    let mut idle_limit = ctx.limits().header_read_timeout;
     let mut res = tokio::select! {
         res = &mut conn => Some(res),
         () = ctx.drain.cancelled() => None,
@@ -368,6 +502,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_loops_pause_only_when_the_system_is_out_of_resources() {
+        let ctx = ServerContext::new(1, 0, &Default::default(), CancellationToken::new());
+        let too_many_files = io::Error::from_raw_os_error(if cfg!(windows) { 10024 } else { 24 });
+        let paused = async |err: &io::Error| {
+            let start = Instant::now();
+            ctx.after_accept_error(err).await;
+            start.elapsed()
+        };
+        let aborted = io::ErrorKind::ConnectionAborted.into();
+        assert_eq!(paused(&aborted).await, Duration::ZERO);
+        assert_eq!(paused(&too_many_files).await, ACCEPT_PAUSE);
+        ctx.drain.cancel();
+        assert_eq!(paused(&too_many_files).await, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_connection_limit_can_change_while_connections_are_open() {
+        let limits = |max_connections| ConnectionLimitsConfig {
+            max_connections,
+            ..Default::default()
+        };
+        let ctx = ServerContext::new(1, 0, &limits(2), CancellationToken::new());
+        let first = ctx.try_slot();
+        let second = ctx.try_slot();
+        assert!(first.is_some() && second.is_some() && ctx.try_slot().is_none());
+        ctx.set_limits(1, 0, &limits(1));
+        drop(first);
+        assert!(ctx.try_slot().is_none(), "one is still open");
+        drop(second);
+        let slot = ctx.try_slot();
+        assert!(slot.is_some() && ctx.try_slot().is_none());
+        ctx.set_limits(1, 0, &limits(2));
+        assert!(ctx.try_slot().is_some());
+    }
 
     fn frame(kind: u8, len: usize) -> Vec<u8> {
         let mut bytes = vec![0, 0, len as u8, kind, 0, 0, 0, 0, 1];

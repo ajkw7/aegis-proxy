@@ -18,8 +18,9 @@ pub(crate) async fn run(
     lease: UpstreamLease,
 ) {
     let server = &connection.server;
+    let limits = server.limits();
     let both = async { tokio::try_join!(client, upstream) };
-    let (client, upstream) = match timeout(server.header_read_timeout, both).await {
+    let (client, upstream) = match timeout(limits.header_read_timeout, both).await {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             debug!(error = %err, "WebSocket upgrade failed");
@@ -39,7 +40,7 @@ pub(crate) async fn run(
                 debug!(error = %err, "WebSocket connection ended with error");
             }
         }
-        () = activity.idle_for(server.stream_idle_timeout) => debug!("WebSocket connection was idle"),
+        () = activity.idle_for(limits.stream_idle_timeout) => debug!("WebSocket connection was idle"),
         () = server.abort.cancelled() => {}
     }
     drop(lease);

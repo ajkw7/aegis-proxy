@@ -24,6 +24,12 @@ impl ProxyConfig {
                 RateLimitBackendConfig::Redis { url, .. } => redact_url(url),
             }
         }
+        if let Some(gw) = &mut cfg.gateway {
+            redact_option(&mut gw.bearer_token);
+            if let Some(url) = &mut gw.api_server_url {
+                redact_url(url);
+            }
+        }
         for cluster in &mut cfg.clusters {
             for ep in &mut cluster.endpoints {
                 redact_url(&mut ep.url);
@@ -33,6 +39,20 @@ impl ProxyConfig {
             redact_values(&mut route.headers);
             redact_values(&mut route.request_headers_add);
             redact_values(&mut route.response_headers_add);
+            for m in route
+                .header_matches
+                .iter_mut()
+                .chain(&mut route.query_matches)
+            {
+                m.value = REDACTED.to_string();
+            }
+            for h in route
+                .request_headers_append
+                .iter_mut()
+                .chain(&mut route.response_headers_append)
+            {
+                h.value = REDACTED.to_string();
+            }
             if let Some(shadow) = &mut route.shadow {
                 redact_values(&mut shadow.headers_add);
             }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/aegis-config",
+    "crates/aegis-gateway",
     "crates/aegis-traffic",
     "crates/aegis-wasm",
     "crates/aegis-proxy",
@@ -16,6 +17,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 aegis-config = { path = "crates/aegis-config" }
+aegis-gateway = { path = "crates/aegis-gateway" }
 aegis-traffic = { path = "crates/aegis-traffic" }
 aegis-wasm = { path = "crates/aegis-wasm" }
 aegis-proxy = { path = "crates/aegis-proxy" }

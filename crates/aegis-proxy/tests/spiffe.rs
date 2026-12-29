@@ -969,3 +969,58 @@ burst = 10
     rt.trigger_shutdown();
     rt.wait_stopped().await;
 }
+
+/// The key is the SPIFFE ID of the trust domain, as specified, or only its name.
+#[tokio::test]
+async fn test_federated_bundles_verify_peers_of_their_trust_domain() {
+    let certs = build_spiffe_certs();
+    let backend_url = spawn_echo_http_backend().await;
+    for key in ["spiffe://untrusted.org", "untrusted.org"] {
+        let initial = build_workload_response(
+            "spiffe://example.org/ns/edge/sa/aegis",
+            &certs.proxy_svid_1,
+            &[&certs.ca1_cert],
+            vec![
+                (key, &certs.foreign_ca_cert),
+                // Neither may replace the bundle of the node's own trust domain.
+                ("spiffe://example.org", &certs.foreign_ca_cert),
+                ("not a trust domain", &certs.foreign_ca_cert),
+            ],
+        );
+        let (socket_uri, _tx) = spawn_mock_workload_api(initial).await;
+        let toml = format!(
+            r#"
+[spiffe]
+workload_api_socket = "{socket_uri}"
+
+[listeners]
+https_addr = "127.0.0.1:0"
+
+[tls]
+spiffe = true
+client_auth = "required"
+allowed_trust_domains = ["example.org", "untrusted.org"]
+
+[[clusters]]
+name = "echo"
+endpoints = [{{ url = "{backend_url}" }}]
+
+[[routes]]
+name = "all"
+backends = [{{ cluster = "echo" }}]
+"#
+        );
+        let cfg = parse_config_str(&toml, false).unwrap();
+        let rt = ProxyRuntime::start(cfg, None).await.unwrap();
+        let url = format!("https://{}/test", rt.bound_addrs.https.unwrap());
+        for svid in [&certs.client_allowed, &certs.client_foreign] {
+            let client = mtls_client(&certs.ca1_cert, svid);
+            let (status, _) = https_get(&client, &url, None)
+                .await
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(status, StatusCode::OK, "{key}");
+        }
+        rt.trigger_shutdown();
+        rt.wait_stopped().await;
+    }
+}

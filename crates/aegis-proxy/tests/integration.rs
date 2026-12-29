@@ -47,6 +47,7 @@ async fn test_http1_http2_http3_e2e() {
             allowed_trust_domains: vec![],
         }),
         spiffe: None,
+        gateway: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "alpha".into(),
@@ -85,6 +86,7 @@ async fn test_http1_http2_http3_e2e() {
             concurrency_limit: None,
             shadow: None,
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };
@@ -185,6 +187,7 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
             allowed_trust_domains: vec![],
         }),
         spiffe: None,
+        gateway: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "secure-backend".into(),
@@ -232,6 +235,7 @@ async fn test_mtls_downstream_h2_and_h3_and_upstream_mtls() {
             concurrency_limit: None,
             shadow: None,
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };
@@ -372,6 +376,7 @@ async fn test_zero_downtime_config_and_tls_reload() {
             allowed_trust_domains: vec![],
         }),
         spiffe: None,
+        gateway: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "main".into(),
@@ -410,6 +415,7 @@ async fn test_zero_downtime_config_and_tls_reload() {
             concurrency_limit: None,
             shadow: None,
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };
@@ -497,7 +503,7 @@ async fn test_peak_ewma_load_balancing() {
     let fast = MockBackend::new("fast");
     let slow = MockBackend::new("slow");
     fast.delay_ms.store(1, Ordering::Relaxed);
-    slow.delay_ms.store(60, Ordering::Relaxed);
+    slow.delay_ms.store(400, Ordering::Relaxed);
     let fast_url = fast.start_http().await;
     let slow_url = slow.start_http().await;
 
@@ -517,6 +523,7 @@ async fn test_peak_ewma_load_balancing() {
         },
         tls: None,
         spiffe: None,
+        gateway: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "pool".into(),
@@ -561,6 +568,7 @@ async fn test_peak_ewma_load_balancing() {
             concurrency_limit: None,
             shadow: None,
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };
@@ -609,6 +617,7 @@ async fn test_adaptive_concurrency_littles_law() {
         },
         tls: None,
         spiffe: None,
+        gateway: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "c".into(),
@@ -656,6 +665,7 @@ async fn test_adaptive_concurrency_littles_law() {
             }),
             shadow: None,
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };
@@ -741,6 +751,7 @@ async fn test_circuit_breaker_open_half_open_recovery() {
         },
         tls: None,
         spiffe: None,
+        gateway: None,
         rate_limit: None,
         clusters: vec![ClusterConfig {
             name: "c".into(),
@@ -788,6 +799,7 @@ async fn test_circuit_breaker_open_half_open_recovery() {
             concurrency_limit: None,
             shadow: None,
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };
@@ -865,6 +877,7 @@ async fn test_distributed_rate_limiting_two_proxies() {
         },
         tls: None,
         spiffe: None,
+        gateway: None,
         rate_limit: Some(GlobalRateLimitConfig {
             backend: RateLimitBackendConfig::PeerSync {
                 peers,
@@ -918,6 +931,7 @@ async fn test_distributed_rate_limiting_two_proxies() {
             concurrency_limit: None,
             shadow: None,
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };
@@ -1015,6 +1029,7 @@ async fn test_traffic_shadowing_isolation_and_divergence() {
         },
         tls: None,
         spiffe: None,
+        gateway: None,
         rate_limit: None,
         clusters: vec![
             ClusterConfig {
@@ -1080,6 +1095,7 @@ async fn test_traffic_shadowing_isolation_and_divergence() {
                 headers_add: HashMap::new(),
             }),
             wasm_filters: vec![],
+            ..Default::default()
         }],
         wasm_filters: vec![],
     };

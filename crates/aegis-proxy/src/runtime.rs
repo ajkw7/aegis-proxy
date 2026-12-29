@@ -11,9 +11,10 @@ use crate::tls::{
 };
 use crate::upstream::{ClusterRuntime, tls_files};
 use aegis_config::{
-    ConfigError, ConfigWatcher, ProxyConfig, RateLimitBackendConfig, ReloadTrigger,
-    UpstreamTlsConfig, load_config_from_path, redacted_url,
+    ConfigError, ConfigWatcher, GatewayControllerConfig, ListenersConfig, ProxyConfig,
+    RateLimitBackendConfig, ReloadTrigger, UpstreamTlsConfig, load_config_from_path, redacted_url,
 };
+use aegis_gateway::{GatewayCertificate, GatewayController, GatewayHooks, GatewayOverlay};
 use aegis_traffic::{
     LocalGcraLimiter, MetricsRegistry, PeerSyncLimiter, RateLimiter, RedisRateLimiter,
 };
@@ -44,6 +45,14 @@ pub struct BoundAddrs {
     pub admin: Option<SocketAddr>,
 }
 
+/// What the active config is made of, each part as it was last accepted.
+struct ConfigSources {
+    /// From the config file or the admin API.
+    base: ProxyConfig,
+    /// From the Kubernetes cluster.
+    gateway: GatewayOverlay,
+}
+
 pub struct ProxyRuntime {
     config_path: Option<PathBuf>,
     pub state: Arc<ArcSwap<RuntimeState>>,
@@ -51,13 +60,19 @@ pub struct ProxyRuntime {
     tls_manager: Option<Arc<DynamicTlsManager>>,
     spiffe_source: Option<Arc<SpiffeSource>>,
     quic_endpoint: parking_lot::Mutex<Option<quinn::Endpoint>>,
-    reload_lock: Mutex<()>,
+    /// Held for the whole of a reload, so that there is one at a time.
+    sources: Mutex<ConfigSources>,
     /// Cancelled when draining starts.
     pub shutdown: CancellationToken,
     /// Cancelled when draining is over and all listeners are closed.
     stopped: CancellationToken,
     pub bound_addrs: BoundAddrs,
     watcher: parking_lot::Mutex<Option<ConfigWatcher>>,
+    server: ServerContext,
+    /// As they were at startup, when the listeners were opened.
+    listeners: ListenersConfig,
+    /// As it was at startup, when the controller was started.
+    gateway: Option<GatewayControllerConfig>,
 }
 
 impl ProxyRuntime {
@@ -111,6 +126,7 @@ impl ProxyRuntime {
 
         let ctx = ServerContext::new(
             config.listeners.max_body_bytes,
+            config.listeners.drain_timeout_ms,
             &config.listeners.limits,
             shutdown.clone(),
         );
@@ -126,13 +142,9 @@ impl ProxyRuntime {
             let tm = tls_manager
                 .as_ref()
                 .ok_or_else(|| ProxyError::Tls("TLS config missing for https_addr".to_string()))?;
-            let addr = bind_and_serve_https(
-                https_addr,
-                tm.tcp_server_config(),
-                Arc::clone(&engine),
-                ctx.clone(),
-            )
-            .await?;
+            let addr =
+                bind_and_serve_https(https_addr, Arc::clone(tm), Arc::clone(&engine), ctx.clone())
+                    .await?;
             info!(%addr, "HTTPS (HTTP/1.1 + HTTP/2) listener started");
             bound_addrs.https = Some(addr);
         }
@@ -142,9 +154,8 @@ impl ProxyRuntime {
             let tm = tls_manager
                 .as_ref()
                 .ok_or_else(|| ProxyError::Tls("TLS config missing for http3_addr".to_string()))?;
-            let quic_cfg = tm.build_quic_server_config()?;
             let (addr, ep) =
-                bind_and_serve_http3(http3_addr, quic_cfg, Arc::clone(&engine), ctx.clone())
+                bind_and_serve_http3(http3_addr, Arc::clone(tm), Arc::clone(&engine), ctx.clone())
                     .await?;
             info!(%addr, "HTTP/3 (QUIC) listener started");
             bound_addrs.http3 = Some(addr);
@@ -177,11 +188,17 @@ impl ProxyRuntime {
             tls_manager,
             spiffe_source,
             quic_endpoint: parking_lot::Mutex::new(quic_ep),
-            reload_lock: Mutex::new(()),
+            sources: Mutex::new(ConfigSources {
+                base: config.clone(),
+                gateway: GatewayOverlay::default(),
+            }),
             shutdown: shutdown.clone(),
             stopped: CancellationToken::new(),
             bound_addrs,
             watcher: parking_lot::Mutex::new(None),
+            server: ctx,
+            listeners: config.listeners.clone(),
+            gateway: config.gateway.clone(),
         });
 
         if let Some(listener) = admin_listener {
@@ -189,7 +206,7 @@ impl ProxyRuntime {
             serve_admin(listener, Arc::clone(&runtime), runtime.stopped.clone());
             info!(addr = ?runtime.bound_addrs.admin, "Admin API listener started");
         }
-        tokio::spawn(drain_on_shutdown(Arc::clone(&runtime), ctx));
+        tokio::spawn(drain_on_shutdown(Arc::clone(&runtime)));
 
         // Spawn active health checkers for initial clusters.
         {
@@ -201,6 +218,18 @@ impl ProxyRuntime {
 
         // Spawn peer rate-limit sync background loop when PeerSync backend is active.
         spawn_peer_sync_loop(Arc::clone(&runtime), shutdown.clone())?;
+
+        // Spawn Kubernetes Gateway API v1 controller when [gateway] is enabled.
+        if let Some(gateway_cfg) = config.gateway.clone()
+            && gateway_cfg.enabled
+        {
+            let hooks = Arc::new(RuntimeGatewayHooks {
+                runtime: Arc::clone(&runtime),
+            });
+            let controller = GatewayController::new(gateway_cfg, config, hooks, shutdown.clone())?;
+            tokio::spawn(controller.run());
+            info!("Kubernetes Gateway API v1 controller started");
+        }
 
         // Apply rotated SPIFFE X.509-SVIDs and trust bundles to downstream TCP/QUIC listeners.
         if let Some(mut rx) = spiffe_gen_rx {
@@ -227,7 +256,7 @@ impl ProxyRuntime {
         // Start file watcher for zero-downtime config and TLS hot-reload.
         if let Some(cfg_path) = config_path {
             // The admin API may have reloaded the config already.
-            let _guard = runtime.reload_lock.lock().await;
+            let _guard = runtime.sources.lock().await;
             let (tls_paths, wasm_paths) =
                 referenced_files(&[&runtime.state.load().config], cfg_path.parent());
             match ConfigWatcher::start(
@@ -280,12 +309,14 @@ impl ProxyRuntime {
         let path = self.config_path.as_ref().ok_or_else(|| {
             ProxyError::Runtime("no config_path configured for disk reload".to_string())
         })?;
+        let mut sources = self.sources.lock().await;
+        // Not before it is this reload's turn, or an older version of the file could win.
         let new_cfg = load_config_from_path(path)?;
-        self.reload_config(new_cfg).await
+        self.replace_base(&mut sources, new_cfg)
     }
 
     pub async fn reload_spiffe_downstream(&self) -> Result<(), ProxyError> {
-        let _guard = self.reload_lock.lock().await;
+        let _guard = self.sources.lock().await;
         let cur = self.state.load_full();
         let (Some(tm), Some(tls_cfg), Some(src)) =
             (&self.tls_manager, &cur.config.tls, &self.spiffe_source)
@@ -303,7 +334,7 @@ impl ProxyRuntime {
     }
 
     pub async fn reload_tls_only(&self) -> Result<(), ProxyError> {
-        let _guard = self.reload_lock.lock().await;
+        let _guard = self.sources.lock().await;
         let cur = self.state.load_full();
         let spiffe_snap = self.spiffe_source.as_ref().map(|s| s.snapshot());
         let mut prepared_tls = None;
@@ -364,18 +395,54 @@ impl ProxyRuntime {
         }
     }
 
+    /// Replaces the config, except for what comes from the Gateway API resources.
     pub async fn reload_config(&self, new_config: ProxyConfig) -> Result<u64, ProxyError> {
-        let _guard = self.reload_lock.lock().await;
+        let mut sources = self.sources.lock().await;
+        self.replace_base(&mut sources, new_config)
+    }
+
+    fn replace_base(
+        &self,
+        sources: &mut ConfigSources,
+        new_config: ProxyConfig,
+    ) -> Result<u64, ProxyError> {
+        new_config.validate()?;
+        let generation = self.apply_sources(&new_config, &sources.gateway)?;
+        if new_config.gateway != self.gateway {
+            warn!("changes to the gateway section need a restart to apply");
+        }
+        sources.base = new_config;
+        Ok(generation)
+    }
+
+    /// Replaces what comes from the Gateway API resources, and nothing else.
+    async fn apply_gateway_overlay(&self, overlay: GatewayOverlay) -> Result<u64, ProxyError> {
+        let mut sources = self.sources.lock().await;
+        let generation = self.apply_sources(&sources.base, &overlay)?;
+        sources.gateway = overlay;
+        Ok(generation)
+    }
+
+    fn apply_sources(
+        &self,
+        base: &ProxyConfig,
+        gateway: &GatewayOverlay,
+    ) -> Result<u64, ProxyError> {
+        let new_config = gateway.merged_into(base);
         new_config.validate()?;
         // Before the new files are read, so that no later change to them is missed.
         self.watch_files_of(&[&self.state.load().config, &new_config]);
-        let res = self.apply_config(new_config);
+        let res = self.apply_config(new_config, &gateway.certificates);
         self.watch_files_of(&[&self.state.load().config]);
         res
     }
 
     /// Everything that can fail runs before the first change to live state.
-    fn apply_config(&self, mut new_config: ProxyConfig) -> Result<u64, ProxyError> {
+    fn apply_config(
+        &self,
+        mut new_config: ProxyConfig,
+        gateway_certificates: &[GatewayCertificate],
+    ) -> Result<u64, ProxyError> {
         // The admin listener keeps its original address, whatever the new config says.
         require_admin_tokens(&new_config, self.bound_addrs.admin)?;
 
@@ -431,8 +498,20 @@ impl ProxyRuntime {
         if let Some((tm, prepared)) = prepared_tls {
             self.commit_tls(tm, prepared);
         }
+        if let Some(tm) = &self.tls_manager {
+            tm.set_gateway_certificates(gateway_certificates);
+        }
         if let Some(peer_sync) = new_state.rate_limiter.as_peer_sync() {
             peer_sync.set_node_id(&new_state.config.node_id);
+        }
+        let listeners = &new_state.config.listeners;
+        self.server.set_limits(
+            listeners.max_body_bytes,
+            listeners.drain_timeout_ms,
+            &listeners.limits,
+        );
+        for name in moved_listeners(&self.listeners, listeners) {
+            warn!("listeners.{name} differs from the address in use and needs a restart to apply");
         }
         self.activate(new_state);
 
@@ -461,7 +540,23 @@ impl ProxyRuntime {
     }
 }
 
-async fn drain_on_shutdown(runtime: Arc<ProxyRuntime>, ctx: ServerContext) {
+/// Names of the listener addresses that are not those the proxy was started with.
+fn moved_listeners(
+    started: &ListenersConfig,
+    new: &ListenersConfig,
+) -> impl Iterator<Item = &'static str> {
+    [
+        ("http_addr", started.http_addr != new.http_addr),
+        ("https_addr", started.https_addr != new.https_addr),
+        ("http3_addr", started.http3_addr != new.http3_addr),
+        ("admin_addr", started.admin_addr != new.admin_addr),
+    ]
+    .into_iter()
+    .filter_map(|(name, moved)| moved.then_some(name))
+}
+
+async fn drain_on_shutdown(runtime: Arc<ProxyRuntime>) {
+    let ctx = &runtime.server;
     ctx.drain.cancelled().await;
     let limit = Duration::from_millis(runtime.state.load().config.listeners.drain_timeout_ms);
     ctx.tasks.close();
@@ -799,9 +894,60 @@ fn error_chain(err: &dyn std::error::Error) -> String {
     causes.join(": ")
 }
 
+struct RuntimeGatewayHooks {
+    runtime: Arc<ProxyRuntime>,
+}
+
+impl GatewayHooks for RuntimeGatewayHooks {
+    fn apply_overlay(
+        &self,
+        overlay: GatewayOverlay,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            self.runtime
+                .apply_gateway_overlay(overlay)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn on_reconcile_ok(&self) {
+        self.runtime
+            .metrics
+            .gateway_reconciles_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_reconcile_err(&self) {
+        self.runtime
+            .metrics
+            .gateway_reconcile_errors_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_listener_addresses_are_named() {
+        let listeners = |toml: &str| {
+            aegis_config::parse_config_str(&format!("[listeners]\n{toml}"), false)
+                .unwrap()
+                .listeners
+        };
+        let started = listeners("http_addr = \"127.0.0.1:1\"\nadmin_addr = \"127.0.0.1:2\"");
+        let moved = |toml: &str| moved_listeners(&started, &listeners(toml)).collect::<Vec<_>>();
+        let same = "http_addr = \"127.0.0.1:1\"\nadmin_addr = \"127.0.0.1:2\"\nmax_body_bytes = 5";
+        assert!(moved(same).is_empty());
+        assert_eq!(
+            moved("http_addr = \"127.0.0.1:3\""),
+            ["http_addr", "admin_addr"]
+        );
+    }
 
     #[test]
     fn unreachable_peers_are_logged_about_once_a_minute() {

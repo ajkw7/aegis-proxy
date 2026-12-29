@@ -24,7 +24,7 @@ pub type ProxyBody = UnsyncBoxBody<Bytes, BodyError>;
 
 /// Fields that must not arrive after a body: they frame or route the message, or are
 /// vouched for by this proxy, which only checks them in the header.
-const FORBIDDEN_TRAILERS: [&str; 22] = [
+const FORBIDDEN_TRAILERS: [&str; 23] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -47,6 +47,7 @@ const FORBIDDEN_TRAILERS: [&str; 22] = [
     "x-client-cert-subject",
     "x-client-cert-cn",
     "x-client-cert-fingerprint",
+    "x-client-cert-spiffe-id",
 ];
 
 pub fn full(data: Bytes) -> ProxyBody {

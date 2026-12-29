@@ -1437,6 +1437,111 @@ async fn quic_sessions_do_not_outlive_the_client_certificate_rules() {
     rt.trigger_shutdown();
 }
 
+type TlsClient = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// Reads until the data ends with `end`. Returns whether it came.
+async fn receives(stream: &mut TlsClient, end: &str) -> bool {
+    let mut out = Vec::new();
+    while !out.ends_with(end.as_bytes()) {
+        match timeout(Duration::from_secs(5), stream.read_u8()).await {
+            Ok(Ok(b)) => out.push(b),
+            _ => return false,
+        }
+    }
+    true
+}
+
+async fn ask(stream: &mut TlsClient, path: &str, answer: &str) -> bool {
+    let request = format!("GET {path} HTTP/1.1\r\nhost: x\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.is_ok() && receives(stream, answer).await
+}
+
+/// How long the server keeps the connection open, at most five seconds.
+async fn time_to_close(stream: &mut TlsClient) -> Duration {
+    let start = std::time::Instant::now();
+    let mut buf = [0; 1024];
+    let closed = async { while matches!(stream.read(&mut buf).await, Ok(1..)) {} };
+    let _ = timeout(Duration::from_secs(5), closed).await;
+    start.elapsed()
+}
+
+#[tokio::test]
+async fn open_connections_end_when_their_certificate_is_no_longer_accepted() {
+    const DRAIN: Duration = Duration::from_millis(1_000);
+    let certs = TestCerts::generate();
+    let backend = raw_backend(|head| {
+        let events = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                      transfer-encoding: chunked\r\n\r\n7\r\npartial\r\n";
+        let unfinished = head.starts_with("GET /events");
+        if unfinished { events } else { OK }.to_string()
+    })
+    .await;
+    let other_ca = certs._dir.path().join("bad-ca.pem");
+    let cfg = |mode: &str, ca: &Path| {
+        let auth = format!(
+            "client_auth = \"{mode}\"\nclient_ca_path = '{}'",
+            ca.display()
+        );
+        let tls = tls_section(&certs.server_cert, &certs.server_key, &auth);
+        let listeners = format!(
+            "https_addr = \"127.0.0.1:0\"\nhttp3_addr = \"127.0.0.1:0\"\n\
+             drain_timeout_ms = {}\n{tls}",
+            DRAIN.as_millis()
+        );
+        config(&simple_config(&listeners, &backend, "", ""))
+    };
+    let rt = ProxyRuntime::start(cfg("optional", &certs.ca_cert), None)
+        .await
+        .unwrap();
+    let https = rt.bound_addrs.https.unwrap();
+    let identity = Some((certs.client_cert.as_path(), certs.client_key.as_path()));
+    let connect = async |identity| {
+        let tls = make_tls_client_config(&certs.ca_cert, identity, vec![]);
+        let tcp = TcpStream::connect(https).await.unwrap();
+        tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap()
+    };
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut connect_quic = async |identity| {
+        let tls = make_tls_client_config(&certs.ca_cert, identity, vec![b"h3".to_vec()]);
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let addr = rt.bound_addrs.http3.unwrap();
+        endpoint.connect(addr, "localhost").unwrap().await.unwrap()
+    };
+    let quic_closes =
+        async |conn: &quinn::Connection, limit| timeout(limit, conn.closed()).await.is_ok();
+
+    let (mut known, mut unknown) = (connect(identity).await, connect(None).await);
+    let (known_quic, unknown_quic) = (connect_quic(identity).await, connect_quic(None).await);
+    assert!(ask(&mut known, "/", "ok").await && ask(&mut unknown, "/", "ok").await);
+
+    // Only the client without a certificate is affected.
+    rt.reload_config(cfg("required", &certs.ca_cert))
+        .await
+        .unwrap();
+    assert!(time_to_close(&mut unknown).await < DRAIN);
+    assert!(quic_closes(&unknown_quic, Duration::from_secs(5)).await);
+    assert!(!quic_closes(&known_quic, Duration::from_millis(300)).await);
+    assert!(ask(&mut known, "/", "ok").await);
+
+    // Now the other one is. Its request in progress has until the drain timeout.
+    let mut busy = connect(identity).await;
+    assert!(ask(&mut busy, "/events", "partial\r\n").await);
+    rt.reload_config(cfg("required", &other_ca)).await.unwrap();
+    let (idle, busy) = tokio::join!(time_to_close(&mut known), time_to_close(&mut busy));
+    assert!(idle < DRAIN / 2, "{idle:?}");
+    assert!(busy > DRAIN / 2 && busy < DRAIN * 3, "{busy:?}");
+    assert!(quic_closes(&known_quic, Duration::from_secs(5)).await);
+
+    // Connections without TLS have no certificate to lose.
+    let url = format!("http://{}/", rt.bound_addrs.http.unwrap());
+    assert_eq!(send("GET", url, &[], "").await.0, StatusCode::OK);
+    rt.trigger_shutdown();
+}
+
 #[tokio::test]
 async fn files_named_by_a_reloaded_config_are_watched() {
     const PASS: &str = include_str!("../../aegis-wasm/tests/noop.wat");

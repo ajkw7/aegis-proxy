@@ -1,0 +1,261 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Namespace",
+      "metadata": {
+        "name": "default",
+        "labels": {
+          "env": "prod"
+        }
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Namespace",
+      "metadata": {
+        "name": "payments",
+        "labels": {
+          "env": "prod"
+        }
+      }
+    },
+    {
+      "apiVersion": "gateway.networking.k8s.io/v1",
+      "kind": "GatewayClass",
+      "metadata": {
+        "name": "aegis",
+        "generation": 1
+      },
+      "spec": {
+        "controllerName": "aegis.io/gateway-controller"
+      }
+    },
+    {
+      "apiVersion": "gateway.networking.k8s.io/v1",
+      "kind": "Gateway",
+      "metadata": {
+        "name": "edge-gw",
+        "namespace": "default",
+        "generation": 1
+      },
+      "spec": {
+        "gatewayClassName": "aegis",
+        "listeners": [
+          {
+            "name": "http",
+            "protocol": "HTTP",
+            "port": 80,
+            "hostname": "*.example.com",
+            "allowedRoutes": {
+              "namespaces": {
+                "from": "Selector",
+                "selector": {
+                  "matchLabels": {
+                    "env": "prod"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "gateway.networking.k8s.io/v1beta1",
+      "kind": "ReferenceGrant",
+      "metadata": {
+        "name": "allow-default-to-payments",
+        "namespace": "payments"
+      },
+      "spec": {
+        "from": [
+          {
+            "group": "gateway.networking.k8s.io",
+            "kind": "HTTPRoute",
+            "namespace": "default"
+          }
+        ],
+        "to": [
+          {
+            "group": "",
+            "kind": "Service",
+            "name": "checkout"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "api",
+        "namespace": "default"
+      },
+      "spec": {
+        "clusterIP": "10.96.10.1",
+        "ports": [
+          {
+            "name": "http",
+            "port": 80,
+            "targetPort": 8080
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "discovery.k8s.io/v1",
+      "kind": "EndpointSlice",
+      "metadata": {
+        "name": "api-abc",
+        "namespace": "default",
+        "labels": {
+          "kubernetes.io/service-name": "api"
+        }
+      },
+      "addressType": "IPv4",
+      "ports": [
+        {
+          "name": "http",
+          "port": 8080
+        }
+      ],
+      "endpoints": [
+        {
+          "addresses": ["10.244.0.10"],
+          "conditions": {
+            "ready": true,
+            "terminating": false
+          }
+        },
+        {
+          "addresses": ["10.244.0.11"],
+          "conditions": {
+            "ready": true,
+            "terminating": false
+          }
+        }
+      ]
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "checkout",
+        "namespace": "payments"
+      },
+      "spec": {
+        "clusterIP": "10.96.20.1",
+        "ports": [
+          {
+            "name": "http",
+            "port": 8080
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "discovery.k8s.io/v1",
+      "kind": "EndpointSlice",
+      "metadata": {
+        "name": "checkout-xyz",
+        "namespace": "payments",
+        "labels": {
+          "kubernetes.io/service-name": "checkout"
+        }
+      },
+      "addressType": "IPv4",
+      "ports": [
+        {
+          "name": "http",
+          "port": 8080
+        }
+      ],
+      "endpoints": [
+        {
+          "addresses": ["10.244.1.20"],
+          "conditions": {
+            "ready": true,
+            "terminating": false
+          }
+        }
+      ]
+    },
+    {
+      "apiVersion": "gateway.networking.k8s.io/v1",
+      "kind": "HTTPRoute",
+      "metadata": {
+        "name": "api-route",
+        "namespace": "default",
+        "generation": 1,
+        "creationTimestamp": "2026-01-01T00:00:00Z"
+      },
+      "spec": {
+        "parentRefs": [
+          {
+            "name": "edge-gw"
+          }
+        ],
+        "hostnames": ["api.example.com"],
+        "rules": [
+          {
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/v1"
+                }
+              }
+            ],
+            "filters": [
+              {
+                "type": "URLRewrite",
+                "urlRewrite": {
+                  "path": {
+                    "type": "ReplacePrefixMatch",
+                    "replacePrefixMatch": "/api"
+                  }
+                }
+              },
+              {
+                "type": "RequestHeaderModifier",
+                "requestHeaderModifier": {
+                  "set": [
+                    {
+                      "name": "x-gateway",
+                      "value": "aegis"
+                    }
+                  ]
+                }
+              }
+            ],
+            "timeouts": {
+              "request": "5s",
+              "backendRequest": "2s"
+            },
+            "retry": {
+              "attempts": 3,
+              "codes": [502, 503],
+              "backoff": "50ms"
+            },
+            "backendRefs": [
+              {
+                "name": "api",
+                "port": 80,
+                "weight": 80
+              },
+              {
+                "name": "checkout",
+                "namespace": "payments",
+                "port": 8080,
+                "weight": 20
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

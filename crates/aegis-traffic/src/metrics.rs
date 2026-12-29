@@ -24,6 +24,8 @@ pub struct MetricsRegistry {
     pub wasm_filter_errors_total: AtomicU64,
     pub spiffe_rotations_total: AtomicU64,
     pub spiffe_errors_total: AtomicU64,
+    pub gateway_reconciles_total: AtomicU64,
+    pub gateway_reconcile_errors_total: AtomicU64,
     pub config_generation: AtomicU64,
     pub active_connections: AtomicI64,
     latency_buckets: [AtomicU64; 10],
@@ -58,6 +60,8 @@ impl MetricsRegistry {
             wasm_filter_errors_total: AtomicU64::new(0),
             spiffe_rotations_total: AtomicU64::new(0),
             spiffe_errors_total: AtomicU64::new(0),
+            gateway_reconciles_total: AtomicU64::new(0),
+            gateway_reconcile_errors_total: AtomicU64::new(0),
             config_generation: AtomicU64::new(1),
             active_connections: AtomicI64::new(0),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -194,6 +198,14 @@ impl MetricsRegistry {
             (
                 "aegis_spiffe_errors_total",
                 self.spiffe_errors_total.load(Ordering::Relaxed),
+            ),
+            (
+                "aegis_gateway_reconciles_total",
+                self.gateway_reconciles_total.load(Ordering::Relaxed),
+            ),
+            (
+                "aegis_gateway_reconcile_errors_total",
+                self.gateway_reconcile_errors_total.load(Ordering::Relaxed),
             ),
         ];
         for (name, val) in counters {

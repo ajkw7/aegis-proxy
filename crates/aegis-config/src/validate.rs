@@ -2,8 +2,8 @@ use crate::ip_range::IpRange;
 use crate::redact::REDACTED;
 use crate::schema::{
     AdaptiveConcurrencyConfig, CircuitBreakerConfig, ClientAuthMode, DownstreamTlsConfig,
-    PathMatchConfig, ProxyConfig, RateLimitBackendConfig, SpiffeConfig, UpstreamTlsConfig,
-    WasmFilterConfig,
+    GatewayControllerConfig, PathMatchConfig, ProxyConfig, RateLimitBackendConfig, RouteConfig,
+    SpiffeConfig, UpstreamTlsConfig, ValueMatchConfig, WasmFilterConfig,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -70,6 +70,10 @@ impl ProxyConfig {
 
         if let Some(spiffe) = &self.spiffe {
             validate_spiffe_config(spiffe, &mut errors);
+        }
+
+        if let Some(gateway) = &self.gateway {
+            validate_gateway_config(gateway, &mut errors);
         }
 
         let needs_tls = self.listeners.https_addr.is_some() || self.listeners.http3_addr.is_some();
@@ -204,12 +208,17 @@ impl ProxyConfig {
                 }
             }
 
-            if route.backends.is_empty() {
+            if route.backends.is_empty()
+                && route.status_backends.is_empty()
+                && route.redirect.is_none()
+            {
                 errors.push(format!(
                     "route '{}' must define at least one backend",
                     route.name
                 ));
             }
+
+            validate_route_actions(route, &mut errors);
 
             for backend in &route.backends {
                 if backend.weight == 0 {
@@ -343,6 +352,10 @@ impl ProxyConfig {
                 .values()
                 .chain(r.request_headers_add.values())
                 .chain(r.response_headers_add.values())
+                .chain(r.header_matches.iter().map(|m| &m.value))
+                .chain(r.query_matches.iter().map(|m| &m.value))
+                .chain(r.request_headers_append.iter().map(|h| &h.value))
+                .chain(r.response_headers_append.iter().map(|h| &h.value))
                 .chain(r.shadow.iter().flat_map(|s| s.headers_add.values()))
                 .any(|v| v == REDACTED)
         }) || self
@@ -425,6 +438,73 @@ pub fn validate_spiffe_id(id: &str) -> Result<(&str, &str), String> {
         }
     }
     Ok((trust_domain, path))
+}
+
+fn validate_gateway_config(cfg: &GatewayControllerConfig, errors: &mut Vec<String>) {
+    if cfg.controller_name.trim().is_empty() {
+        errors.push("gateway.controller_name must not be empty".to_string());
+    }
+    if let Some(raw_url) = &cfg.api_server_url {
+        if is_redacted_url(raw_url) {
+            errors.push(
+                "gateway.api_server_url contains a redacted placeholder in place of a real URL"
+                    .to_string(),
+            );
+        } else {
+            match Url::parse(raw_url) {
+                Ok(u) if (u.scheme() == "http" || u.scheme() == "https") && u.has_host() => {}
+                Ok(u) => errors.push(format!(
+                    "gateway.api_server_url '{}' must use http or https with a host (got scheme '{}')",
+                    crate::redacted_url(raw_url),
+                    u.scheme()
+                )),
+                Err(e) => errors.push(format!(
+                    "gateway.api_server_url '{}' is not a valid URL: {e}",
+                    crate::redacted_url(raw_url)
+                )),
+            }
+        }
+    }
+    if let Some(tok) = cfg.bearer_token.as_deref() {
+        if tok.trim().is_empty() {
+            errors.push("gateway.bearer_token must not be empty".to_string());
+        }
+        if tok == REDACTED {
+            errors.push("gateway.bearer_token is a redacted placeholder, not a token".to_string());
+        }
+    }
+    if let Some(path) = &cfg.bearer_token_path
+        && path.as_os_str().is_empty()
+    {
+        errors.push("gateway.bearer_token_path must not be empty".to_string());
+    }
+    if let Some(path) = &cfg.ca_cert_path
+        && path.as_os_str().is_empty()
+    {
+        errors.push("gateway.ca_cert_path must not be empty".to_string());
+    }
+    if cfg.insecure_skip_tls_verify && cfg.ca_cert_path.is_some() {
+        errors.push(
+            "gateway.insecure_skip_tls_verify cannot be combined with gateway.ca_cert_path"
+                .to_string(),
+        );
+    }
+    for ns in &cfg.watch_namespaces {
+        if ns.trim().is_empty() {
+            errors.push("gateway.watch_namespaces entries must not be empty".to_string());
+        }
+    }
+    if cfg.resync_interval_ms == 0 {
+        errors.push("gateway.resync_interval_ms must be > 0".to_string());
+    }
+    if cfg.connect_timeout_ms == 0 {
+        errors.push("gateway.connect_timeout_ms must be > 0".to_string());
+    }
+    if let Some(addr) = &cfg.status_address
+        && addr.trim().is_empty()
+    {
+        errors.push("gateway.status_address must not be empty".to_string());
+    }
 }
 
 fn validate_spiffe_config(cfg: &SpiffeConfig, errors: &mut Vec<String>) {
@@ -593,6 +673,168 @@ fn validate_wasm_filters<'a>(
         }
     }
     names
+}
+
+fn validate_route_actions(route: &RouteConfig, errors: &mut Vec<String>) {
+    let mut fail = |problem: String| errors.push(format!("route '{}' {problem}", route.name));
+
+    for (field, matches) in [
+        ("header_matches", &route.header_matches),
+        ("query_matches", &route.query_matches),
+    ] {
+        for ValueMatchConfig { name, value, regex } in matches {
+            if name.is_empty() || (field == "header_matches" && !is_header_name(name)) {
+                fail(format!("{field} has invalid name '{name}'"));
+            }
+            if *regex && let Err(e) = full_match_regex(value) {
+                fail(format!("{field} '{name}' has invalid regex: {e}"));
+            }
+        }
+    }
+
+    for (field, names, managed) in [
+        (
+            "request_headers_remove",
+            &route.request_headers_remove,
+            is_managed_request_header as fn(&str) -> bool,
+        ),
+        (
+            "response_headers_remove",
+            &route.response_headers_remove,
+            is_managed_response_header,
+        ),
+    ] {
+        for name in names {
+            if !is_header_name(name) {
+                fail(format!("{field} has invalid name '{name}'"));
+            } else if managed(name) {
+                fail(format!("{field} cannot change '{name}'"));
+            }
+        }
+    }
+    for (field, entries, managed) in [
+        (
+            "request_headers_append",
+            &route.request_headers_append,
+            is_managed_request_header as fn(&str) -> bool,
+        ),
+        (
+            "response_headers_append",
+            &route.response_headers_append,
+            is_managed_response_header,
+        ),
+    ] {
+        for h in entries {
+            if !is_header_name(&h.name) || !is_header_value(&h.value) {
+                fail(format!("{field} has invalid header '{}'", h.name));
+            } else if managed(&h.name) {
+                fail(format!("{field} cannot change '{}'", h.name));
+            }
+        }
+    }
+
+    if let Some(path) = &route.rewrite_path {
+        if !path.starts_with('/') || path.contains(['?', '#']) || !is_header_value(path) {
+            fail("rewrite_path must be a path that starts with '/'".to_string());
+        }
+        if route.strip_prefix.is_some() || route.rewrite_prefix.is_some() {
+            fail("rewrite_path cannot be combined with strip_prefix or rewrite_prefix".to_string());
+        }
+    }
+
+    if let Some(redirect) = &route.redirect {
+        if !route.backends.is_empty() || !route.status_backends.is_empty() {
+            fail("cannot have both redirect and backends".to_string());
+        }
+        if !matches!(redirect.status, 301 | 302 | 303 | 307 | 308) {
+            fail("redirect.status must be 301, 302, 303, 307 or 308".to_string());
+        }
+        if let Some(scheme) = &redirect.scheme
+            && !matches!(scheme.as_str(), "http" | "https")
+        {
+            fail("redirect.scheme must be http or https".to_string());
+        }
+        if let Some(host) = &redirect.hostname
+            && (host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+        {
+            fail(format!("redirect.hostname '{host}' is not a host name"));
+        }
+        if redirect.port == Some(0) {
+            fail("redirect.port must be > 0".to_string());
+        }
+    }
+
+    for backend in &route.status_backends {
+        if !(400..=599).contains(&backend.status) {
+            fail("status_backends status must be within 400..=599".to_string());
+        }
+        if backend.weight == 0 {
+            fail("status_backends weight must be > 0".to_string());
+        }
+    }
+
+    if route.total_timeout_ms == Some(0) {
+        fail("total_timeout_ms must be > 0".to_string());
+    }
+}
+
+/// Compiles a pattern that has to match a value from start to end.
+pub fn full_match_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    // On its own as well, because `a)|(b` would only be valid, and match more, inside the group.
+    Regex::new(pattern)?;
+    Regex::new(&format!("^(?:{pattern})$"))
+}
+
+pub fn is_header_name(name: &str) -> bool {
+    is_http_token(name)
+}
+
+pub fn is_header_value(value: &str) -> bool {
+    value.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
+}
+
+/// Headers that describe the connection or the framing of the message.
+const CONNECTION_HEADERS: [&str; 10] = [
+    "connection",
+    "content-length",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Request headers whose content upstreams have to be able to rely on.
+const CLIENT_HEADERS: [&str; 10] = [
+    "forwarded",
+    "host",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "x-client-cert-subject",
+    "x-client-cert-cn",
+    "x-client-cert-fingerprint",
+    "x-client-cert-spiffe-id",
+];
+
+/// Whether a request header is the proxy's own business, which routes cannot take over by
+/// removing or appending to it.
+pub fn is_managed_request_header(name: &str) -> bool {
+    is_managed_response_header(name) || CLIENT_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// Like [`is_managed_request_header`], for responses.
+pub fn is_managed_response_header(name: &str) -> bool {
+    CONNECTION_HEADERS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(name))
 }
 
 fn is_http_token(s: &str) -> bool {

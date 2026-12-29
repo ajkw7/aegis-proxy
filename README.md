@@ -16,7 +16,7 @@ cargo run -p aegis-cli -- run --config my-aegis.toml
 
 Unknown config fields are an error, at startup and on reload. A reload that fails for any reason, including a certificate that does not belong to its key, leaves the running config in force. Certificates are also reloaded when a symlink on the way to them changes, as certbot and Kubernetes secrets do it. The files watched are those the active config refers to: the config itself, the listener's certificate, key and client CA, the clusters' `tls` files and the WASM modules.
 
-A reload that changes `client_auth` or the client CA applies to every new connection, resumed TLS sessions included. Connections that are already open are kept. Other reloads leave TLS sessions valid. Concurrency limits keep counting the requests that were open before a reload.
+A reload that changes `client_auth` or the client CA applies to every new connection, resumed TLS sessions included. Connections that are already open are checked against the new rules with the certificate they presented. Those that would not be accepted any more get no new requests, and requests in progress, WebSockets included, have `drain_timeout_ms` to finish. The others stay open. Other reloads leave TLS sessions valid. Concurrency limits keep counting the requests that were open before a reload. New `max_body_bytes` and `[listeners.limits]` values apply to new connections and requests; connections over a lowered `max_connections` stay open. Changed listener addresses need a restart, and the log says so.
 
 ## Rate limiting
 
@@ -31,7 +31,7 @@ On a loopback `admin_addr` no setup is needed, but without a token requests from
 
 ## Limits and timeouts
 
-Client connections are bounded by `[listeners.limits]` (`max_connections` 10000, `header_read_timeout_ms` 30000, which also closes idle keep-alive connections and clients that stop accepting the response, on all HTTP versions and whether or not they send pings, `body_read_timeout_ms` 60000, `tls_handshake_timeout_ms` 10000, `stream_idle_timeout_ms` 300000). Upstream responses are bounded per cluster by `request_timeout_ms`, body included, and `max_response_bytes` (64 MiB). The body and request timeouts only count time spent waiting for the client or the upstream respectively, so neither pays for the other's slowness. A `GET`, `HEAD`, `DELETE` or `OPTIONS` request that leaves open whether it has a body is only passed on once its first data or its end has arrived.
+Client connections are bounded by `[listeners.limits]` (`max_connections` 10000, `header_read_timeout_ms` 30000, which also closes idle keep-alive connections and ends responses that the client stops accepting, for each HTTP/2 and HTTP/3 stream on its own and whether or not the client sends pings, `body_read_timeout_ms` 60000, `tls_handshake_timeout_ms` 10000, `stream_idle_timeout_ms` 300000). Upstream responses are bounded per cluster by `request_timeout_ms`, body included, and `max_response_bytes` (64 MiB). The body and request timeouts only count time spent waiting for the client or the upstream respectively, so neither pays for the other's slowness. A `GET`, `HEAD`, `DELETE` or `OPTIONS` request that leaves open whether it has a body is only passed on once its first data or its end has arrived.
 
 ## Streaming
 
@@ -65,6 +65,53 @@ Aegis can verify X.509-SVID URI SANs (`spiffe://<trust-domain>/<path>`) on both 
 - Set `spiffe = true` on `[tls]` or `[clusters.tls]` instead of static PEM paths. Trust bundles are keyed strictly by trust domain to prevent cross-domain spoofing, and rotated bundles rebuild TCP/QUIC `ServerConfig`s so resumed TLS sessions cannot bypass revoked roots.
 - Enforce authorization with `allowed_spiffe_ids` and/or `allowed_trust_domains` (also usable with static CAs). Route rate limits support `key_by = { type = "spiffe_id" }`.
 - Prometheus counters: `aegis_spiffe_rotations_total` and `aegis_spiffe_errors_total`.
+
+## Kubernetes Gateway API v1 controller
+
+With a `[gateway]` section, Aegis runs a controller (`crates/aegis-gateway`) that watches `GatewayClass`, `Gateway`, `HTTPRoute`, `ReferenceGrant` (`v1beta1`/`v1`), `Service`, `EndpointSlice` and `Namespace` resources, adds what they ask for to the running config, and publishes the result in their `/status`.
+
+- Settings: `enabled` (default `true`), `controller_name` (default `"aegis.io/gateway-controller"`), `api_server_url` (defaults to in-cluster `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`), `bearer_token` or `bearer_token_path` (defaults to `/var/run/secrets/kubernetes.io/serviceaccount/token`, re-read on requests for ServiceAccount token rotation), `ca_cert_path` (defaults to in-cluster `ca.crt`), `insecure_skip_tls_verify`, `watch_namespaces` (empty = cluster-wide), `resync_interval_ms` (default `30000`), `connect_timeout_ms` (default `5000`), `update_status` (default `true`), and `status_address`. Changes to this section need a restart, and the log says so.
+- Permissions: `get`, `list` and `watch` on the resources above, `get` on the Secrets that listeners refer to, and `patch` on the status of `gatewayclasses`, `gateways` and `httproutes`. Secrets are not watched but read again every `resync_interval_ms`, so a renewed certificate takes up to that long.
+- The clusters and routes of the config file and those from the cluster are kept apart and used together. Either side can change at any time without affecting the other, and a change that does not lead to a valid config leaves the last good one in force. If that happens to a change in the cluster, the status says so and the controller tries again.
+- Entries of other controllers in the status of an `HTTPRoute` are kept.
+- To see the config that a JSON bundle of resources leads to, as TOML or JSON and without the certificates of its Secrets:
+
+```bash
+cargo run -p aegis-cli -- render-gateway --manifests examples/gateway-api/bundle.json --format toml
+```
+
+- Prometheus counters: `aegis_gateway_reconciles_total` and `aegis_gateway_reconcile_errors_total`.
+
+### Supported
+
+- Listeners: `HTTP`, and `HTTPS` with `mode: Terminate`. Routes of an HTTP listener are only served without TLS and those of an HTTPS listener only over TLS (HTTP/3 included). The certificate is chosen by the SNI host among the listeners' host names, the most specific first, before the one of `[tls]`. The proxy listens on the addresses in `[listeners]`: an HTTP listener needs `http_addr`, and an HTTPS listener needs `https_addr` or `http3_addr` and a `[tls]` section. A listener without its address is reported as `PortUnavailable`. `allowedRoutes` and `parentRefs` with `sectionName` and `port` are followed.
+- Matches: paths (`Exact`, `PathPrefix` by path element, `RegularExpression`), method, headers and query parameters (`Exact`, or `RegularExpression` for the whole value). A regular expression for a path may match anywhere in it unless it is anchored with `^` and `$`.
+- Filters of a rule, each type once: `RequestHeaderModifier`, `ResponseHeaderModifier`, `URLRewrite`, `RequestRedirect`, and `RequestMirror`.
+- `backendRefs` to Services, by weight, and `timeouts`. `request` includes all retries.
+- `retry`: `attempts` are those after the first. Only idempotent requests are retried.
+- `ReferenceGrant` for `backendRefs`, `RequestMirror` and `certificateRefs` in other namespaces.
+
+A rule whose backends cannot be used keeps its requests and answers them with 500, or with 503 if a Service has no ready endpoints. If only some backends cannot be used, that applies to their share of the weights.
+
+### Not supported
+
+What is not supported is not ignored: the log has a warning, and the resource has a status such as `Accepted=False` with the reason `UnsupportedValue`, or `PartiallyInvalid` if other rules of the route are served.
+
+- Other filters (`ExtensionRef`, `CORS`, ...), and header modifiers for headers that the proxy manages itself (`Host`, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Client-Cert-*`, `Content-Length` and connection headers): the rule answers with 500. Use `URLRewrite` to change the host.
+- Filters of a single `backendRef`: the requests for this backend are answered with 500.
+- Other conditions in a match, and invalid ones: the match is not served, so its requests can reach other rules that match them.
+- Other listener protocols (`TLS`, `TCP`, `UDP`), `mode: Passthrough`, and validation of client certificates by a listener: the listener is not programmed. A `[tls]` section with `client_auth` applies to all listeners.
+- Different ports for listeners of the same protocol: they are served as one, on the address in `[listeners]`. This is only logged.
+
+These have no entry in the log or status:
+
+- `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`, and `sessionPersistence` are not read.
+- A request can use a route of any listener of its protocol that fits its host, also if a listener with a more specific host name exists. Conflicts between listeners are not reported.
+- A timeout of `0s` does not switch timeouts off; the proxy's own remain in force.
+
+### In config files
+
+Routes in a config file can use the same features: `client_tls` (`true` or `false` to serve only requests with or without TLS), `header_matches` and `query_matches` (lists of `name`, `value` and `regex`), `rewrite_path`, `request_headers_remove`, `request_headers_append`, `response_headers_remove`, `response_headers_append`, `redirect` (`scheme`, `hostname`, `port`, `status`), `status_backends` (shares of requests to answer with an error `status`, by `weight` next to `backends`), and `total_timeout_ms`. Headers are removed first, then set (`*_headers_add`), then appended.
 
 ## Upstreams
 

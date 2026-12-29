@@ -126,6 +126,7 @@ fn base_config(
         tls: None,
         spiffe: None,
         rate_limit: None,
+        gateway: None,
         clusters: vec![ClusterConfig {
             name: "echo".into(),
             lb_policy: Default::default(),
@@ -163,6 +164,7 @@ fn base_config(
             concurrency_limit: None,
             shadow: None,
             wasm_filters: route_filters,
+            ..Default::default()
         }],
         wasm_filters,
     }

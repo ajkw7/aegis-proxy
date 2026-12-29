@@ -742,9 +742,16 @@ type H3Client = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 /// A client that keeps its connection alive with pings.
 async fn h3_client(rt: &ProxyRuntime, certs: &TestCerts) -> (quinn::Connection, H3Client) {
+    h3_client_with(rt, certs, quinn::TransportConfig::default()).await
+}
+
+async fn h3_client_with(
+    rt: &ProxyRuntime,
+    certs: &TestCerts,
+    mut transport: quinn::TransportConfig,
+) -> (quinn::Connection, H3Client) {
     let tls = make_tls_client_config(&certs.ca_cert, None, vec![b"h3".to_vec()]);
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_millis(50)));
     config.transport_config(Arc::new(transport));
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -834,6 +841,41 @@ async fn http2_pings_do_not_keep_a_stalled_client_connected() {
 }
 
 #[tokio::test]
+async fn a_stalled_http2_stream_ends_while_the_others_go_on() {
+    let backend = slow_or_endless_backend().await;
+    let rt = proxy(&backend, NO_STALLS, "", "").await;
+    let (mut send, _conn) = h2_client(&rt).await;
+    let mut download = async || {
+        let body = Empty::<Bytes>::new().boxed_unsync();
+        let request = Request::get("http://x/download").body(body).unwrap();
+        send.send_request(request).await.unwrap().into_body()
+    };
+    let mut stalled = download().await;
+    let mut moving = download().await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1_200) {
+        moving.frame().await.unwrap().unwrap();
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    // What had arrived before may still be read, but then comes the reset.
+    let end = async {
+        loop {
+            match stalled.frame().await {
+                Some(Ok(_)) => {}
+                end => return end,
+            }
+        }
+    };
+    let end = timeout(SOON, end).await.expect("the stream was left open");
+    assert!(matches!(end, Some(Err(_))), "it looks complete: {end:?}");
+    for _ in 0..200 {
+        moving.frame().await.unwrap().unwrap();
+    }
+    rt.trigger_shutdown();
+}
+
+#[tokio::test]
 async fn http3_pings_do_not_keep_an_idle_or_stalled_client_connected() {
     let certs = TestCerts::generate();
     let backend = slow_or_endless_backend().await;
@@ -878,6 +920,44 @@ async fn http3_pings_do_not_keep_an_idle_or_stalled_client_connected() {
     timeout(SOON, stalled.closed())
         .await
         .expect("the stalled connection was left open");
+    rt.trigger_shutdown();
+}
+
+#[tokio::test]
+async fn slow_http3_downloads_that_make_progress_are_not_cut() {
+    const PIECE: usize = 8 * 1024;
+    let certs = TestCerts::generate();
+    let backend = slow_or_endless_backend().await;
+    let limit = "limits = { header_read_timeout_ms = 1000 }";
+    let listeners = format!("{limit}\n{}", http3_listener(&certs));
+    let rt = proxy(&backend, &listeners, "", "").await;
+    // With a small window, the client's pace is also that of the proxy.
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window((2 * PIECE as u32).into());
+    let (_conn, mut send) = h3_client_with(&rt, &certs, transport).await;
+    let request = Request::get("https://localhost/download").body(()).unwrap();
+    let mut call = send.send_request(request).await.unwrap();
+    call.finish().await.unwrap();
+    call.recv_response().await.unwrap();
+
+    // About 80 KB within the limit, which is less than the proxy may get from the upstream
+    // at once.
+    let start = Instant::now();
+    let (mut total, mut due) = (0, 0);
+    while start.elapsed() < Duration::from_secs(5) {
+        due += PIECE;
+        while total < due {
+            match timeout(SOON, call.recv_data()).await.unwrap() {
+                Ok(Some(data)) => total += data.remaining(),
+                end => panic!(
+                    "cut after {total} bytes and {:?}: {:?}",
+                    start.elapsed(),
+                    end.err()
+                ),
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
     rt.trigger_shutdown();
 }
 
@@ -1072,5 +1152,137 @@ async fn reloads_do_not_forget_open_streams() {
     })
     .await;
     assert_eq!(status().await, "200");
+    rt.trigger_shutdown();
+}
+
+#[tokio::test]
+async fn over_long_paths_do_not_count_against_endpoints() {
+    let breaker = "circuit_breaker = { consecutive_failures = 1 }";
+    let (primary, shadow) = (MockBackend::new("primary"), MockBackend::new("shadow"));
+    let shadow_url = shadow.start_http().await;
+    let rt = proxy(
+        &primary.start_http().await,
+        "",
+        &format!(
+            "{breaker}\n[[clusters]]\nname = \"s\"\n{breaker}\n\
+             endpoints = [{{ url = \"{shadow_url}/{}\" }}]",
+            "p".repeat(100)
+        ),
+        "retries = { max_attempts = 3 }\nshadow = { cluster = \"s\", percentage = 100.0 }",
+    )
+    .await;
+    let status = async |path_len: usize| {
+        let path = "a".repeat(path_len - 1);
+        let request = format!("GET /{path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+        read_to_close(&mut connect(&rt, &request).await).await[9..12].to_string()
+    };
+    // Too long for either endpoint, then only for the one of the shadow cluster.
+    assert_eq!(status(65_530).await, "414");
+    assert_eq!(status(65_480).await, "200");
+    let shadow_errors = async || {
+        rt.metrics
+            .shadow_errors_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    wait_until("the shadow request has failed", async || {
+        shadow_errors().await == 1
+    })
+    .await;
+    assert_eq!(status(10).await, "200");
+    wait_until("a normal request is mirrored", async || {
+        shadow.hits.load(std::sync::atomic::Ordering::Relaxed) == 1
+    })
+    .await;
+    assert_eq!(primary.hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+    rt.trigger_shutdown();
+}
+
+#[tokio::test]
+async fn split_http2_cookies_arrive_as_one_field() {
+    let backend = MockBackend::new("b");
+    let rt = proxy(&backend.start_http().await, "", "", "").await;
+    let (mut send, _conn) = h2_client(&rt).await;
+    let req = Request::get("http://x/")
+        .header("cookie", "a=1")
+        .header("cookie", "session=2")
+        .body(Empty::new().boxed_unsync())
+        .unwrap();
+    assert_eq!(send.send_request(req).await.unwrap().status(), 200);
+    let seen = backend.captured.lock().await;
+    let cookies: Vec<&str> = seen[0]
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "cookie")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(cookies, ["a=1; session=2"]);
+    rt.trigger_shutdown();
+}
+
+#[tokio::test]
+async fn certificate_headers_cannot_be_sent_as_trailers() {
+    let (got_tx, mut got) = mpsc::channel(1);
+    let backend = tcp_backend(move |mut s| {
+        let got_tx = got_tx.clone();
+        async move {
+            read_until(&mut s, "\r\n\r\n").await;
+            let request = read_until(&mut s, "\r\n\r\n").await;
+            s.write_all(OK.as_bytes()).await.unwrap();
+            got_tx.send(request).await.unwrap();
+        }
+    })
+    .await;
+    let rt = proxy(&backend, "", "", "").await;
+    let names = ["subject", "cn", "fingerprint", "spiffe-id"].map(|n| format!("x-client-cert-{n}"));
+    let trailers: String = names.iter().map(|n| format!("{n}: forged\r\n")).collect();
+    let request = format!(
+        "POST / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\ntrailer: {}, x-end\r\n\r\n\
+         2\r\nhi\r\n0\r\n{trailers}x-end: 1\r\n\r\n",
+        names.join(", ")
+    );
+    let _client = connect(&rt, &request).await;
+    let seen = timeout(SOON, got.recv()).await.unwrap().unwrap();
+    assert!(
+        seen.contains("x-end: 1") && !seen.contains("forged"),
+        "{seen}"
+    );
+    rt.trigger_shutdown();
+}
+
+#[tokio::test]
+async fn reloads_change_the_limits_for_clients() {
+    let backend = tcp_backend(|mut s| async move {
+        read_until(&mut s, "zz").await;
+        s.write_all(OK.as_bytes()).await.unwrap();
+    })
+    .await;
+    let rt = proxy(&backend, "", "", "").await;
+    let status = async |rt: &ProxyRuntime| {
+        let post =
+            "POST / HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: 9\r\n\r\nxxxxxxxzz";
+        read_to_close(&mut connect(rt, post).await).await[9..12].to_string()
+    };
+    assert_eq!(status(&rt).await, "200");
+    let keep_alive = "POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 9\r\n\r\nxxxxxxxzz";
+    let mut open = connect(&rt, keep_alive).await;
+    read_until(&mut open, "ok").await;
+    let mut config = rt.state.load().config.clone();
+    config.listeners.max_body_bytes = 5;
+    config.listeners.limits.header_read_timeout_ms = 300;
+    rt.reload_config(config.clone()).await.unwrap();
+    assert_eq!(status(&rt).await, "413");
+    assert_eq!(read_to_close(&mut connect(&rt, "").await).await, "");
+
+    config.listeners.limits.max_connections = 1;
+    rt.reload_config(config).await.unwrap();
+    assert_eq!(
+        read_to_close(&mut connect(&rt, GET).await).await,
+        "",
+        "over the limit"
+    );
+    // Open since before the reload.
+    open.write_all(keep_alive.as_bytes()).await.unwrap();
+    let head = read_until(&mut open, "\r\n\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 413"), "{head}");
     rt.trigger_shutdown();
 }

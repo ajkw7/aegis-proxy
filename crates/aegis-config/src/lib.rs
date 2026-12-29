@@ -7,7 +7,10 @@ pub mod watcher;
 pub use ip_range::IpRange;
 pub use redact::{REDACTED, redacted_url};
 pub use schema::*;
-pub use validate::{ConfigError, validate_spiffe_id, validate_trust_domain};
+pub use validate::{
+    ConfigError, full_match_regex, is_header_name, is_header_value, is_managed_request_header,
+    is_managed_response_header, validate_spiffe_id, validate_trust_domain,
+};
 pub use watcher::{ConfigWatcher, ReloadTrigger, load_config_from_path, parse_config_str};
 
 #[cfg(test)]
@@ -213,6 +216,9 @@ endpoints = [{ url = "http://u:s3cret-ep@127.0.0.1:3001" }, { url = "http://127.
 [[routes]]
 name = "r"
 request_headers_add = { authorization = "Bearer s3cret-hdr" }
+request_headers_append = [{ name = "x-key", value = "s3cret-append" }]
+header_matches = [{ name = "x-key", value = "s3cret-match", regex = true }]
+query_matches = [{ name = "key", value = "s3cret-query" }]
 backends = [{ cluster = "c" }]
 [routes.shadow]
 cluster = "c"
@@ -290,6 +296,64 @@ backends = [{{ cluster = "ok" }}]
         for bad in [r#"["GET POST"]"#, r#"["GET,POST"]"#, r#"[""]"#] {
             let err = parse_config_str(&toml(bad), false).unwrap_err();
             assert!(err.to_string().contains("invalid method"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn route_actions_are_checked() {
+        let toml = |route: &str| {
+            format!(
+                r#"
+[listeners]
+http_addr = "127.0.0.1:8080"
+[[clusters]]
+name = "c"
+endpoints = [{{ url = "http://127.0.0.1:3001" }}]
+[[routes]]
+name = "r"
+{route}
+"#
+            )
+        };
+        for good in [
+            "status_backends = [{ status = 503, weight = 1 }]",
+            "redirect = { scheme = \"https\", status = 308 }",
+            "backends = [{ cluster = \"c\" }]\nresponse_headers_remove = [\"server\"]",
+        ] {
+            parse_config_str(&toml(good), false).unwrap();
+        }
+        for (bad, problem) in [
+            ("", "at least one backend"),
+            (
+                "status_backends = [{ status = 200, weight = 1 }]",
+                "400..=599",
+            ),
+            ("status_backends = [{ status = 500, weight = 0 }]", "weight"),
+            ("redirect = { status = 200 }", "redirect.status"),
+            (
+                "redirect = {}\nbackends = [{ cluster = \"c\" }]",
+                "both redirect and backends",
+            ),
+            (
+                "backends = [{ cluster = \"c\" }]\nrequest_headers_remove = [\"X-Forwarded-For\"]",
+                "cannot change",
+            ),
+            (
+                "backends = [{ cluster = \"c\" }]\nresponse_headers_remove = [\"content-length\"]",
+                "cannot change",
+            ),
+            (
+                "backends = [{ cluster = \"c\" }]\nrewrite_path = \"x\"",
+                "rewrite_path",
+            ),
+            // Would match more than intended if it was only checked as part of a group.
+            (
+                "backends = [{ cluster = \"c\" }]\nheader_matches = [{ name = \"a\", value = \"b)|(c\", regex = true }]",
+                "header_matches",
+            ),
+        ] {
+            let err = parse_config_str(&toml(bad), false).unwrap_err().to_string();
+            assert!(err.contains(problem), "{bad}: {err}");
         }
     }
 
@@ -452,5 +516,67 @@ allowed_trust_domains = ["example.org"]
             err.contains("require rate_limit.backend.spiffe = true"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn validate_and_redact_gateway_config() {
+        let valid = r#"
+[listeners]
+http_addr = "127.0.0.1:8080"
+
+[gateway]
+api_server_url = "https://10.96.0.1:443"
+bearer_token = "k8s-sa-s3cret"
+ca_cert_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+watch_namespaces = ["default", "payments"]
+resync_interval_ms = 15000
+connect_timeout_ms = 3000
+status_address = "203.0.113.10"
+"#;
+        let cfg = parse_config_str(valid, false).unwrap();
+        let gw = cfg.gateway.as_ref().unwrap();
+        assert!(gw.enabled);
+        assert_eq!(gw.controller_name, "aegis.io/gateway-controller");
+        assert!(gw.update_status);
+
+        let redacted_json = serde_json::to_string(&cfg.redacted()).unwrap();
+        assert!(!redacted_json.contains("k8s-sa-s3cret"), "{redacted_json}");
+        let err = parse_config_str(&redacted_json, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("redacted"), "{err}");
+
+        let unknown = r#"
+[listeners]
+http_addr = "127.0.0.1:8080"
+[gateway]
+typo = true
+"#;
+        let err = parse_config_str(unknown, false).unwrap_err().to_string();
+        assert!(err.contains("typo"), "{err}");
+
+        let invalid = r#"
+[listeners]
+http_addr = "127.0.0.1:8080"
+[gateway]
+controller_name = "  "
+api_server_url = "ftp://bad.local"
+bearer_token = " "
+ca_cert_path = "ca.pem"
+insecure_skip_tls_verify = true
+watch_namespaces = [""]
+resync_interval_ms = 0
+connect_timeout_ms = 0
+status_address = " "
+"#;
+        let err = parse_config_str(invalid, false).unwrap_err().to_string();
+        assert!(err.contains("gateway.controller_name"), "{err}");
+        assert!(err.contains("gateway.api_server_url"), "{err}");
+        assert!(err.contains("gateway.bearer_token"), "{err}");
+        assert!(err.contains("gateway.insecure_skip_tls_verify"), "{err}");
+        assert!(err.contains("gateway.watch_namespaces"), "{err}");
+        assert!(err.contains("gateway.resync_interval_ms"), "{err}");
+        assert!(err.contains("gateway.connect_timeout_ms"), "{err}");
+        assert!(err.contains("gateway.status_address"), "{err}");
     }
 }

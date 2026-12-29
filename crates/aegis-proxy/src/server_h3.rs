@@ -3,7 +3,8 @@ use crate::connection::{Activity, ClientConnection, ServerContext};
 use crate::error::ProxyError;
 use crate::pipeline::{HttpProtocol, ProxyEngine, RequestContext};
 use crate::quic;
-use crate::tls::{ClientCertIdentity, extract_client_identity};
+use crate::stall::MAX_PIECE;
+use crate::tls::{ClientCertIdentity, DynamicTlsManager, extract_client_identity};
 use bytes::{Buf, Bytes};
 use h3::error::{Code, StreamError};
 use h3::server::RequestStream;
@@ -26,14 +27,14 @@ const CLOSE_LINGER: Duration = Duration::from_secs(1);
 
 pub async fn bind_and_serve_http3(
     addr: &str,
-    quic_server_config: quinn::ServerConfig,
+    tls: Arc<DynamicTlsManager>,
     engine: Arc<ProxyEngine>,
     ctx: ServerContext,
 ) -> Result<(SocketAddr, quinn::Endpoint), ProxyError> {
     let bind_addr: SocketAddr = addr
         .parse()
         .map_err(|e| ProxyError::Runtime(format!("invalid http3_addr '{addr}': {e}")))?;
-    let endpoint = quinn::Endpoint::server(quic_server_config, bind_addr)?;
+    let endpoint = quinn::Endpoint::server(tls.build_quic_server_config()?, bind_addr)?;
     let local_addr = endpoint.local_addr()?;
     let accept_endpoint = endpoint.clone();
 
@@ -55,10 +56,11 @@ pub async fn bind_and_serve_http3(
                 continue;
             };
             let engine = Arc::clone(&engine);
-            let ctx_conn = ctx.clone();
+            let ctx_conn = ctx.for_connection();
+            let client_auth = tls.watch_client_auth();
             ctx.tasks.spawn(async move {
                 let handshake = tokio::select! {
-                    res = timeout(ctx_conn.tls_handshake_timeout, incoming.into_future()) => res,
+                    res = timeout(ctx_conn.limits().tls_handshake_timeout, incoming.into_future()) => res,
                     () = ctx_conn.drain.cancelled() => return,
                 };
                 let quic_conn = match handshake {
@@ -74,12 +76,14 @@ pub async fn bind_and_serve_http3(
                 };
 
                 let peer_addr = quic_conn.remote_address();
-                let client_cert: Option<ClientCertIdentity> = quic_conn
+                let certs = quic_conn
                     .peer_identity()
                     .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
-                    .and_then(|certs| extract_client_identity(&certs));
+                    .map(|certs| *certs);
+                let client_cert: Option<ClientCertIdentity> =
+                    certs.as_deref().and_then(extract_client_identity);
 
-                let idle_limit = ctx_conn.header_read_timeout;
+                let idle_limit = ctx_conn.limits().header_read_timeout;
                 let (quic, last_accepted) = quic::Connection::new(quic_conn.clone());
                 let setup = timeout(idle_limit, h3::server::Connection::new(quic)).await;
                 let mut h3_conn = match setup {
@@ -96,6 +100,7 @@ pub async fn bind_and_serve_http3(
 
                 let conn =
                     ClientConnection::new(ctx_conn.clone(), slot, Arc::clone(&engine.metrics));
+                conn.end_once(client_auth.refuses(certs));
 
                 let must_end = async {
                     tokio::select! {
@@ -186,7 +191,7 @@ async fn handle_h3_stream(
     ctx: RequestContext,
 ) -> Result<(), String> {
     // Also the time a client may take to accept more response data.
-    let stall_limit = ctx.connection.server.header_read_timeout;
+    let stall_limit = ctx.connection.server.limits().header_read_timeout;
     let (req_head, stream) = timeout(stall_limit, resolver.resolve_request())
         .await
         .map_err(|_| "request header timed out".to_string())?
@@ -210,8 +215,12 @@ async fn handle_h3_stream(
         while let Some(frame) = resp_body.frame().await {
             let frame = frame.map_err(|e| e.to_string())?;
             match frame.into_data() {
-                Ok(data) if data.is_empty() => {}
-                Ok(data) => within(stall_limit, send.send_data(data)).await?,
+                Ok(mut data) => {
+                    while !data.is_empty() {
+                        let piece = data.split_to(data.len().min(MAX_PIECE));
+                        within(stall_limit, send.send_data(piece)).await?;
+                    }
+                }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
                         within(stall_limit, send.send_trailers(trailers)).await?;

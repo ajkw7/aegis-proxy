@@ -1,6 +1,7 @@
 use crate::error::ProxyError;
 use crate::spiffe::{SpiffePolicy, SpiffeSnapshot, SpiffeSource, extract_spiffe_id_from_der};
 use aegis_config::{ClientAuthMode, DownstreamTlsConfig, UpstreamTlsConfig};
+use aegis_gateway::GatewayCertificate;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicServerConfig;
@@ -20,6 +21,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::watch;
 use webpki::{EndEntityCert, KeyUsage};
 use x509_parser::prelude::*;
 
@@ -81,23 +83,70 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[derive(Debug)]
 pub struct DynamicCertResolver {
     current: ArcSwap<CertifiedKey>,
+    /// By the host name of the listener, which can start with `*.` or be empty for all names.
+    /// They come before the current one.
+    gateway: ArcSwap<HashMap<String, Vec<Arc<CertifiedKey>>>>,
 }
 
 impl DynamicCertResolver {
     pub fn new(key: CertifiedKey) -> Self {
         Self {
             current: ArcSwap::from_pointee(key),
+            gateway: ArcSwap::default(),
         }
     }
 
     pub fn update(&self, key: CertifiedKey) {
         self.current.store(Arc::new(key));
     }
+
+    fn update_gateway(&self, certificates: &[GatewayCertificate]) {
+        let mut by_host: HashMap<String, Vec<Arc<CertifiedKey>>> = HashMap::new();
+        for cert in certificates {
+            let host = cert.hostname.clone().unwrap_or_default();
+            by_host.entry(host).or_default().push(Arc::clone(&cert.key));
+        }
+        self.gateway.store(Arc::new(by_host));
+    }
+
+    /// The certificate of the most specific Gateway listener for the name that the client has
+    /// asked for. If there are several, one that is valid for the name and that the client can
+    /// verify is preferred.
+    fn resolve_gateway(&self, hello: &ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let by_host = self.gateway.load();
+        if by_host.is_empty() {
+            return None;
+        }
+        let name = hello.server_name().unwrap_or_default().to_ascii_lowercase();
+        let parents = name.match_indices('.').map(|(dot, _)| &name[dot..]);
+        let keys = by_host.get(&name).or_else(|| {
+            parents
+                .map(|parent| format!("*{parent}"))
+                .find_map(|wildcard| by_host.get(&wildcard))
+                .or_else(|| by_host.get(""))
+        })?;
+        let usable = |key: &&Arc<CertifiedKey>| {
+            let schemes = hello.signature_schemes();
+            key.key.choose_scheme(schemes).is_some()
+        };
+        let valid = |key: &&Arc<CertifiedKey>| {
+            let name = ServerName::try_from(name.as_str());
+            let cert = key.end_entity_cert().map(EndEntityCert::try_from);
+            matches!((name, cert), (Ok(name), Ok(Ok(cert)))
+                if cert.verify_is_valid_for_subject_name(&name).is_ok())
+        };
+        keys.iter()
+            .find(|key| usable(key) && valid(key))
+            .or_else(|| keys.iter().find(usable))
+            .or_else(|| keys.first())
+            .cloned()
+    }
 }
 
 impl ResolvesServerCert for DynamicCertResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.current.load_full())
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.resolve_gateway(&client_hello)
+            .or_else(|| Some(self.current.load_full()))
     }
 }
 
@@ -129,6 +178,32 @@ impl DynamicClientCertVerifier {
 
     fn update(&self, state: ClientVerifierState) {
         self.state.store(Arc::new(state));
+    }
+
+    /// Whether a client that has presented these certificates could connect now.
+    fn accepts(&self, certs: Option<&[CertificateDer<'_>]>) -> bool {
+        match certs.and_then(<[_]>::split_first) {
+            Some((leaf, rest)) => self.verify_client_cert(leaf, rest, UnixTime::now()).is_ok(),
+            None => !self.client_auth_mandatory(),
+        }
+    }
+}
+
+/// Lets a connection find out about new rules for client certificates.
+pub(crate) struct ClientAuthWatch {
+    verifier: Arc<DynamicClientCertVerifier>,
+    changed: watch::Receiver<()>,
+}
+
+impl ClientAuthWatch {
+    /// Completes once new rules are in force that do not accept these certificates.
+    pub(crate) async fn refuses(mut self, certs: Option<Vec<CertificateDer<'static>>>) {
+        while self.changed.changed().await.is_ok() {
+            if !self.verifier.accepts(certs.as_deref()) {
+                return;
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -217,7 +292,8 @@ pub struct DynamicTlsManager {
     cert_resolver: Arc<DynamicCertResolver>,
     client_verifier: Arc<DynamicClientCertVerifier>,
     client_auth_rules: Mutex<ClientAuthRules>,
-    tcp_config: Arc<ArcSwap<ServerConfig>>,
+    client_auth_changed: watch::Sender<()>,
+    tcp_config: ArcSwap<ServerConfig>,
     forward_client_cert_headers: ArcSwap<bool>,
 }
 
@@ -253,7 +329,8 @@ impl DynamicTlsManager {
             cert_resolver,
             client_verifier,
             client_auth_rules: Mutex::new(rules),
-            tcp_config: Arc::new(ArcSwap::new(tcp_config)),
+            client_auth_changed: watch::Sender::new(()),
+            tcp_config: ArcSwap::new(tcp_config),
             forward_client_cert_headers: ArcSwap::from_pointee(cfg.forward_client_cert_headers),
         })
     }
@@ -298,12 +375,26 @@ impl DynamicTlsManager {
         self.client_verifier.update(new.verifier_state);
         self.tcp_config.store(new.tcp_config);
         *self.client_auth_rules.lock() = new.rules;
+        self.client_auth_changed.send_replace(());
         Some(new.quic_config)
     }
 
+    /// Replaces the certificates of the Gateway API listeners.
+    pub fn set_gateway_certificates(&self, certificates: &[GatewayCertificate]) {
+        self.cert_resolver.update_gateway(certificates);
+    }
+
+    /// To be called before the handshake, so that no change of the rules is missed.
+    pub(crate) fn watch_client_auth(&self) -> ClientAuthWatch {
+        ClientAuthWatch {
+            verifier: Arc::clone(&self.client_verifier),
+            changed: self.client_auth_changed.subscribe(),
+        }
+    }
+
     /// The config for the TCP listener, to be read anew for each connection.
-    pub fn tcp_server_config(&self) -> Arc<ArcSwap<ServerConfig>> {
-        Arc::clone(&self.tcp_config)
+    pub fn tcp_server_config(&self) -> Arc<ServerConfig> {
+        self.tcp_config.load_full()
     }
 
     pub fn build_quic_server_config(&self) -> Result<quinn::ServerConfig, ProxyError> {

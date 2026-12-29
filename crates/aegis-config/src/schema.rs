@@ -15,11 +15,73 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub rate_limit: Option<GlobalRateLimitConfig>,
     #[serde(default)]
+    pub gateway: Option<GatewayControllerConfig>,
+    #[serde(default)]
     pub clusters: Vec<ClusterConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
     #[serde(default)]
     pub wasm_filters: Vec<WasmFilterConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayControllerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_gateway_controller_name")]
+    pub controller_name: String,
+    #[serde(default)]
+    pub api_server_url: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub bearer_token_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub insecure_skip_tls_verify: bool,
+    #[serde(default)]
+    pub watch_namespaces: Vec<String>,
+    #[serde(default = "default_gateway_resync_interval_ms")]
+    pub resync_interval_ms: u64,
+    #[serde(default = "default_gateway_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub update_status: bool,
+    #[serde(default)]
+    pub status_address: Option<String>,
+}
+
+impl Default for GatewayControllerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            controller_name: default_gateway_controller_name(),
+            api_server_url: None,
+            bearer_token: None,
+            bearer_token_path: None,
+            ca_cert_path: None,
+            insecure_skip_tls_verify: false,
+            watch_namespaces: Vec::new(),
+            resync_interval_ms: default_gateway_resync_interval_ms(),
+            connect_timeout_ms: default_gateway_connect_timeout_ms(),
+            update_status: true,
+            status_address: None,
+        }
+    }
+}
+
+fn default_gateway_controller_name() -> String {
+    "aegis.io/gateway-controller".to_string()
+}
+
+fn default_gateway_resync_interval_ms() -> u64 {
+    30_000
+}
+
+fn default_gateway_connect_timeout_ms() -> u64 {
+    5_000
 }
 
 fn default_node_id() -> String {
@@ -54,7 +116,8 @@ pub struct ListenersConfig {
     pub trusted_proxies: Vec<String>,
 }
 
-/// Protection against slow or excessive clients. Read at startup only, like the addresses.
+/// Protection against slow or excessive clients. A reload applies to new connections and
+/// requests; only the listener addresses need a restart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConnectionLimitsConfig {
@@ -516,10 +579,59 @@ fn default_shadow_max_in_flight() -> usize {
     64
 }
 
+/// A share of a route's requests that the proxy answers itself, with an error status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusBackend {
+    pub status: u16,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+/// Condition on a header or query parameter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueMatchConfig {
+    pub name: String,
+    pub value: String,
+    /// Take `value` as a regular expression that the whole value has to match.
+    #[serde(default)]
+    pub regex: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderEntry {
+    pub name: String,
+    pub value: String,
+}
+
+/// Answers with a redirect. What is left out stays as the client requested it, except that
+/// a new scheme comes with its default port. The path is that of the route's rewrite rules.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedirectConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default = "default_redirect_status")]
+    pub status: u16,
+}
+
+fn default_redirect_status() -> u16 {
+    302
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     pub name: String,
+    /// Only serve clients that are connected over TLS (`true`) or over plain HTTP (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_tls: Option<bool>,
     #[serde(default)]
     pub hosts: Vec<String>,
     #[serde(default)]
@@ -528,17 +640,46 @@ pub struct RouteConfig {
     pub methods: Vec<String>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// Further conditions on headers, all of which have to hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_matches: Vec<ValueMatchConfig>,
+    /// Conditions on query parameters, all of which have to hold. The first value counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_matches: Vec<ValueMatchConfig>,
     #[serde(default)]
     pub strip_prefix: Option<String>,
     #[serde(default)]
     pub rewrite_prefix: Option<String>,
+    /// Replaces the whole path. The query stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_path: Option<String>,
+    /// Headers of the client that are not passed on. Applied before the additions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers_remove: Vec<String>,
+    /// Sets headers, replacing any values they have.
     #[serde(default)]
     pub request_headers_add: HashMap<String, String>,
+    /// Adds values next to those that the headers already have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers_append: Vec<HeaderEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers_remove: Vec<String>,
     #[serde(default)]
     pub response_headers_add: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers_append: Vec<HeaderEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<RedirectConfig>,
+    #[serde(default)]
     pub backends: Vec<WeightedBackend>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_backends: Vec<StatusBackend>,
+    /// Overrides the cluster's `request_timeout_ms`, which limits each attempt.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Limits all attempts together, along with the pauses between them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_timeout_ms: Option<u64>,
     #[serde(default)]
     pub retries: Option<RetryConfig>,
     #[serde(default)]
